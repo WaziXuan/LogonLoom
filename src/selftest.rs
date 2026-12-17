@@ -133,6 +133,11 @@ impl Launcher for FakeLauncher {
         std::thread::sleep(self.hold);
         self.active.fetch_sub(1, Ordering::SeqCst);
         self.log.lock().unwrap().push((item.name.clone(), Instant::now()));
+        // "flaky…" items fail twice, then start.
+        let tries = self.log.lock().unwrap().iter().filter(|x| x.0 == item.name).count();
+        if item.name.starts_with("flaky") && tries <= 2 {
+            return Err("not yet".into());
+        }
         if self.fail.contains(&item.name) { Err("boom".into()) } else { Ok(Launched { pid: Some(1), how: "fake".into() }) }
     }
     fn find_running(&self, item: &ManagedItem) -> Result<Option<(u32, String)>, String> {
@@ -183,7 +188,12 @@ fn orchestrate(t: &mut T) {
     off.enabled = false;
     let mut half = item("half-taken", Group::High, 0, &[]);
     half.pending = true;
-    cfg.items = vec![steam, rc, clash, watt, broken, after_broken, never, already, off, half];
+    let flaky = item("flaky", Group::Low, 0, &[]);
+    let after_flaky = item("after-flaky", Group::Low, 0, &["flaky"]);
+    let mut flaky_task = item("flaky-task", Group::Low, 0, &[]);
+    flaky_task.target.kind = TargetKind::Task;
+    flaky_task.skip_if_running = false;
+    cfg.items = vec![steam, rc, clash, watt, broken, after_broken, never, already, off, half, flaky, after_flaky, flaky_task];
 
     let fl = Arc::new(FakeLauncher { log: Mutex::new(vec![]), fail: vec!["broken".into()], running: vec!["already".into()], active: AtomicUsize::new(0), peak: AtomicUsize::new(0), hold: Duration::from_millis(150) });
     let fc = Arc::new(FakeChecker { calls: AtomicUsize::new(0), after: 2 });
@@ -192,9 +202,14 @@ fn orchestrate(t: &mut T) {
     co.poll_min = Duration::from_millis(50);
     co.poll_max = Duration::from_millis(100);
     co.recheck_config = false;
+    co.retry_waits = vec![Duration::from_millis(50), Duration::from_millis(100)];
     let co = Arc::new(co);
     let s = co.run(None);
     let log = fl.log.lock().unwrap().clone();
+    let tries = |n: &str| log.iter().filter(|x| x.0 == n).count();
+    t.check("a launch that fails twice is retried and starts", tries("flaky") == 3, tries("flaky"));
+    t.check("…a permanent failure stops after three attempts", tries("broken") == 3, tries("broken"));
+    t.check("…an item that cannot be checked for a running copy is tried once", tries("flaky-task") == 1, tries("flaky-task"));
     let at = |n: &str| log.iter().find(|(x, _)| x == n).map(|(_, i)| i.duration_since(start).as_secs_f64());
     let last = |n: &str| s.last.values().zip(s.last.keys()).find(|(_, k)| co.summary.lock().unwrap().events.iter().any(|e| &e.item_id == *k && e.item_name == n)).map(|(v, _)| *v);
     let state = |n: &str| last(n);

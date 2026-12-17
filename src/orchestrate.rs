@@ -638,6 +638,14 @@ pub struct Coordinator {
     pub on_event: Option<Arc<dyn Fn(&Event) + Send + Sync>>,
     /// Re-read managed.json right before launching (an item released meanwhile is not started). Off in self-tests.
     pub recheck_config: bool,
+    /// Pauses before trying again when a launch itself failed (nothing was started).
+    pub retry_waits: Vec<Duration>,
+}
+
+/// How one launch attempt ended: settled (with the result for dependents), or the launch call failed.
+enum Attempt {
+    Settled(bool),
+    LaunchFailed(String),
 }
 
 impl Coordinator {
@@ -661,6 +669,7 @@ impl Coordinator {
             cfg, launcher, checker, base, base_instant, summary: Arc::new(Mutex::new(summary)),
             ready: Arc::new((Mutex::new(HashMap::new()), Condvar::new())), slots: Arc::new((Mutex::new((slots, Default::default())), Condvar::new())),
             cancel: Arc::new(AtomicBool::new(false)), poll_min: Duration::from_millis(500), poll_max: Duration::from_secs(2), on_event: None, recheck_config: true,
+            retry_waits: vec![Duration::from_secs(2), Duration::from_secs(8)],
         }
     }
 
@@ -872,9 +881,36 @@ impl Coordinator {
                 }
             }
         }
+        // Right after logon a launch can fail for a moment (a drive not mounted yet, a file still locked).
+        // Each attempt checks again under the lock that the program does not run. A task or a shell-opened
+        // shortcut that is not checked for a running copy gets one attempt only.
+        let may_retry = it.skip_if_running || matches!(it.target.kind, TargetKind::Exe | TargetKind::Script);
+        let mut waits = self.retry_waits.iter().filter(|_| may_retry);
+        loop {
+            match self.attempt(it, deadline, timeout) {
+                Attempt::Settled(ok) => return ok,
+                Attempt::LaunchFailed(e) => match waits.next() {
+                    Some(w) if Instant::now() + *w < deadline => {
+                        self.emit(it, ItemState::Launching, tf!("没有启动成功，{:.0} 秒后重试：{}", "launch failed, trying again in {:.0} s: {}", w.as_secs_f64(), e), None);
+                        if !self.sleep_until(Instant::now() + *w) {
+                            self.emit(it, ItemState::Cancelled, "", None);
+                            return false;
+                        }
+                    }
+                    _ => {
+                        self.emit(it, ItemState::Failed, e, None);
+                        return false;
+                    }
+                },
+            }
+        }
+    }
+
+    fn attempt(&self, it: &ManagedItem, deadline: Instant, timeout: Duration) -> Attempt {
+        use Attempt::{LaunchFailed, Settled};
         // ... then a slot, handed out in (group, order) order ...
         if !self.take_slot(it, deadline) {
-            return false;
+            return Settled(false);
         }
         // ... then the cross-process launch lock, and check again under it: a manual "launch now", a CLI run
         // and the logon run can never both start the same program.
@@ -884,14 +920,14 @@ impl Coordinator {
             Err(e) => {
                 self.give_slot();
                 self.emit(it, ItemState::Blocked, e, None);
-                return false;
+                return Settled(false);
             }
         };
         if let Err((state, why)) = self.still_wanted(it) {
             drop(lock);
             self.give_slot();
             self.emit(it, state, why, None);
-            return false;
+            return Settled(false);
         }
         if it.skip_if_running {
             match self.launcher.find_running(it) {
@@ -899,14 +935,14 @@ impl Coordinator {
                     drop(lock);
                     self.give_slot();
                     self.emit(it, ItemState::AlreadyRunning, path, (pid != 0).then_some(pid));
-                    return self.readiness(it, timeout);
+                    return Settled(self.readiness(it, timeout));
                 }
                 Ok(None) => {}
                 Err(e) => {
                     drop(lock);
                     self.give_slot();
                     self.emit(it, ItemState::Blocked, tf!("无法确认是否已在运行，为免重复启动没有启动：{}", "cannot tell whether it already runs; not started: {}", e), None);
-                    return false;
+                    return Settled(false);
                 }
             }
         }
@@ -916,12 +952,9 @@ impl Coordinator {
         self.give_slot();
         match r {
             Ok(l) => self.emit(it, ItemState::Started, l.how, l.pid),
-            Err(e) => {
-                self.emit(it, ItemState::Failed, e, None);
-                return false;
-            }
+            Err(e) => return LaunchFailed(e),
         }
-        self.readiness(it, timeout)
+        Settled(self.readiness(it, timeout))
     }
 
     fn readiness(&self, it: &ManagedItem, timeout: Duration) -> bool {

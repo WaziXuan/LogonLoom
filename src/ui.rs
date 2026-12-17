@@ -15,18 +15,19 @@ use crate::orchestrate::{self, Condition, Group, ItemState, ManagedConfig, Manag
 use crate::takeover;
 use crate::tf;
 
-/// Run `f` on a short-lived worker thread in the COM multithreaded apartment (Task Scheduler,
-/// registry writes), never on the UI thread whose apartment belongs to the windowing library.
-fn on_mta<R: Send>(f: impl FnOnce() -> R + Send) -> R {
-    std::thread::scope(|s| {
-        s.spawn(|| {
-            crate::tasks::com_init();
-            f()
-        })
-        .join()
-        .expect("worker thread")
-    })
+/// What to do in the window once a background job is finished.
+type Done = Box<dyn FnOnce(&mut App, &egui::Context) + Send>;
+
+/// Work off the UI thread (Task Scheduler, registry writes, waiting for a run).
+struct Job {
+    label: String,
+    /// Changes Windows or the configuration: one at a time.
+    writes: bool,
+    rx: Receiver<Done>,
 }
+
+/// The change in progress, so closing the window lets it finish instead of cutting it in half.
+static WRITER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
 
 /// Only one management window: a second `--ui` brings the first to the front instead.
 fn single_instance() -> bool {
@@ -60,6 +61,10 @@ pub fn run(shot: Option<std::path::PathBuf>) {
     };
     if let Err(e) = eframe::run_native("LogonLoom", opts, Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, shot))))) {
         core::log(format!("ui failed: {e}"));
+    }
+    let w = WRITER.lock().unwrap().take();
+    if let Some(w) = w {
+        let _ = w.join();
     }
 }
 
@@ -562,6 +567,9 @@ struct App {
     task_installed: bool,
     task_problem: Option<String>,
     shot: Option<Shot>,
+    jobs: Vec<Job>,
+    /// The selection was moved by the keyboard: bring it into view.
+    scroll_sel: bool,
 }
 
 impl App {
@@ -597,6 +605,8 @@ impl App {
             task_installed: false,
             task_problem: None,
             shot: shot.map(|dir| Shot { dir, idx: 0, frames: 0, waiting: false }),
+            jobs: vec![],
+            scroll_sel: false,
         };
         a.refresh_all(ctx, false);
         a
@@ -642,6 +652,95 @@ impl App {
                 self.toast(ctx, tf!("没有保存：{}", "Not saved: {}", e), Tone::Red, None);
             }
         }
+    }
+
+    /// A change to Windows or the configuration is in progress.
+    fn busy(&self) -> bool {
+        self.jobs.iter().any(|j| j.writes)
+    }
+
+    /// Run `f` on a worker thread in the COM multithreaded apartment, then `done` back in the window.
+    fn work<R: Send + 'static>(&mut self, ctx: &egui::Context, label: String, writes: bool, f: impl FnOnce() -> R + Send + 'static, done: impl FnOnce(&mut App, &egui::Context, R) + Send + 'static) {
+        if writes && self.busy() {
+            self.toast(ctx, t("上一个改动还没完成，请稍等", "The previous change is still in progress"), Tone::Yellow, None);
+            return;
+        }
+        let (tx, rx) = channel::<Done>();
+        let c = ctx.clone();
+        let h = std::thread::spawn(move || {
+            crate::tasks::com_init();
+            let r = f();
+            let _ = tx.send(Box::new(move |a, ctx| done(a, ctx, r)));
+            c.request_repaint();
+        });
+        if writes {
+            *WRITER.lock().unwrap() = Some(h);
+        }
+        self.jobs.push(Job { label, writes, rx });
+    }
+
+    fn finish_jobs(&mut self, ctx: &egui::Context) {
+        let mut done = vec![];
+        self.jobs.retain(|j| match j.rx.try_recv() {
+            Ok(d) => {
+                done.push(d);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(_) => false,
+        });
+        for d in done {
+            d(self, ctx);
+        }
+    }
+
+    /// A change whose outcome is one sentence.
+    fn change(&mut self, ctx: &egui::Context, label: &str, f: impl FnOnce() -> Result<String, String> + Send + 'static) {
+        self.work(ctx, label.into(), true, f, |a, ctx, r| match r {
+            Ok(s) => a.after_change(ctx, s, Tone::Green, None),
+            Err(e) => a.after_change(ctx, e, Tone::Red, None),
+        });
+    }
+
+    /// Launch all managed items (or only these), in a process of its own so closing the window does not stop it.
+    fn launch(&mut self, ctx: &egui::Context, ids: Vec<String>) {
+        use std::os::windows::process::CommandExt;
+        if self.jobs.iter().any(|j| !j.writes) {
+            self.toast(ctx, t("上一次启动还没结束", "The previous run has not finished"), Tone::Yellow, None);
+            return;
+        }
+        match std::process::Command::new(paths::exe()).arg("--launch-managed").args(ids).creation_flags(0x0800_0000).spawn() {
+            Ok(mut child) => {
+                self.toast(ctx, t("已开始按编排启动，结果见「启动时间线」", "Launching; see Timeline for results"), Tone::Blue, None);
+                self.work(ctx, t("正在按编排启动…", "Launching…").into(), false, move || child.wait().is_ok_and(|s| s.success()), |a, ctx, ok| {
+                    a.run_idx = 0;
+                    a.tl_sel = None;
+                    let bad = a.runs_reload();
+                    if !ok || bad > 0 {
+                        a.toast(ctx, t("有程序没有启动成功，见「启动时间线」", "Some programs did not start; see Timeline"), Tone::Red, None);
+                    } else {
+                        a.toast(ctx, t("启动完成", "Launch finished"), Tone::Green, None);
+                    }
+                });
+            }
+            Err(e) => self.toast(ctx, e.to_string(), Tone::Red, None),
+        }
+    }
+
+    /// Reload the run records; returns how many items of the latest run went wrong.
+    fn runs_reload(&mut self) -> usize {
+        self.runs = orchestrate::recent_runs(30);
+        self.run_idx = self.run_idx.min(self.runs.len().saturating_sub(1));
+        self.runs.first().map(|r| r.last.values().filter(|s| s.is_bad()).count()).unwrap_or(0)
+    }
+
+    /// ↑ / ↓ as -1 / +1, unless a dialog is open or something other than the search box has the focus.
+    fn arrow(&self, ctx: &egui::Context) -> i32 {
+        let free = ctx.memory(|m| m.focused()).is_none_or(|f| f == Id::new("search"));
+        if !free || self.editor.is_some() || self.take.is_some() || self.confirm.is_some() || egui::Popup::is_any_open(ctx) {
+            return 0;
+        }
+        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) as i32 - i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) as i32)
     }
 
     fn after_change(&mut self, ctx: &egui::Context, msg: String, tone: Tone, undo: Option<String>) {
@@ -699,6 +798,7 @@ impl eframe::App for App {
                 }
             }
         }
+        self.finish_jobs(&ctx);
         self.shortcuts(&ctx);
         self.sidebar(ui, &ctx);
         egui::CentralPanel::default().frame(Frame::new().fill(BG).inner_margin(Margin { left: 28, right: 28, top: 22, bottom: 16 })).show(ui, |ui| {
@@ -784,6 +884,9 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 ui.horizontal(|ui| {
                     match &self.scan {
+                        _ if !self.jobs.is_empty() => {
+                            ui.label(txt(&self.jobs.last().unwrap().label, 11.0, TEXT2));
+                        }
                         Some(s) => {
                             ui.label(txt(tf!("{} 项 · {} ms", "{} entries · {} ms", s.entries.len(), s.took_ms), 11.0, TEXT3));
                         }
@@ -792,7 +895,7 @@ impl App {
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.scan_rx.is_some() {
+                        if self.scan_rx.is_some() || !self.jobs.is_empty() {
                             ui.spinner();
                         } else if icon_button(ui, I_REFRESH, t("重新扫描", "Rescan")).clicked() {
                             self.refresh_all(ctx, false);
@@ -839,10 +942,7 @@ impl App {
         });
         ui.add_space(14.0);
         if fix {
-            match on_mta(takeover::install_self_task) {
-                Ok(()) => self.after_change(ctx, t("已创建登录任务", "Logon task created").into(), Tone::Green, None),
-                Err(e) => self.after_change(ctx, e, Tone::Red, None),
-            }
+            self.change(ctx, t("正在创建登录任务…", "Creating the logon task…"), || takeover::install_self_task().map(|_| t("已创建登录任务", "Logon task created").into()));
         }
     }
 
@@ -886,12 +986,9 @@ impl App {
                 t.until = t.until.max(now + 3.0);
             }
         }
-        if let Some(i) = undo {
+        if let Some(i) = undo.filter(|_| !self.busy()) {
             let op = self.toasts.remove(i).undo.unwrap_or_default();
-            match on_mta(|| changes::undo(&op)) {
-                Ok(s) => self.after_change(ctx, s, Tone::Green, None),
-                Err(s) => self.after_change(ctx, s, Tone::Red, None),
-            }
+            self.change(ctx, t("正在撤销…", "Undoing…"), move || changes::undo(&op));
         } else if let Some(i) = close {
             self.toasts.remove(i);
         }
@@ -986,6 +1083,9 @@ impl App {
         } else {
             collapsed.insert(Tier::Windows);
         }
+        let arrow = self.arrow(ctx);
+        let scroll_sel = std::mem::take(&mut self.scroll_sel);
+        let mut order: Vec<String> = vec![];
         let managed = &self.managed;
         let cfg = &self.cfg;
 
@@ -1099,6 +1199,10 @@ impl App {
                     }
                     for e in list {
                         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+                        order.push(e.id.clone());
+                        if scroll_sel && selected.as_ref() == Some(&e.id) {
+                            ui.scroll_to_rect(rect.expand2(vec2(0.0, 36.0)), None);
+                        }
                         if !ui.is_rect_visible(rect) {
                             continue;
                         }
@@ -1185,6 +1289,15 @@ impl App {
                 }
             });
         });
+        if arrow != 0 && !order.is_empty() {
+            let i = match selected.as_ref().and_then(|s| order.iter().position(|x| x == s)) {
+                Some(p) => (p as i32 + arrow).clamp(0, order.len() as i32 - 1),
+                None => 0,
+            };
+            selected = Some(order[i as usize].clone());
+            self.scroll_sel = true;
+            ctx.request_repaint();
+        }
         self.inv_filter = flt;
         self.hide_services = hide_svc;
         self.selected = selected;
@@ -1201,10 +1314,11 @@ impl App {
             match what {
                 "enable" | "disable" => {
                     let en = what == "enable";
-                    match on_mta(|| changes::set_enabled(&e, en, if en { Action::Enable } else { Action::Disable }, None, "")) {
-                        Ok(rec) => self.after_change(ctx, tf!("已{}「{}」", "{} '{}'", if en { t("启用", "Enabled") } else { t("停用", "Disabled") }, e.name), Tone::Green, Some(rec.op_id)),
-                        Err(err) => self.after_change(ctx, tf!("没有改动「{}」：{}", "'{}' not changed: {}", e.name, err), Tone::Red, None),
-                    }
+                    let name = e.name.clone();
+                    self.work(ctx, t("正在修改…", "Changing…").into(), true, move || changes::set_enabled(&e, en, if en { Action::Enable } else { Action::Disable }, None, ""), move |a, ctx, r| match r {
+                        Ok(rec) => a.after_change(ctx, tf!("已{}「{}」", "{} '{}'", if en { t("启用", "Enabled") } else { t("停用", "Disabled") }, name), Tone::Green, Some(rec.op_id)),
+                        Err(err) => a.after_change(ctx, tf!("没有改动「{}」：{}", "'{}' not changed: {}", name, err), Tone::Red, None),
+                    });
                 }
                 "mine" => {
                     if self.cfg.is_mine(&e.id) {
@@ -1231,8 +1345,10 @@ impl App {
     }
 
     fn take_window(&mut self, ctx: &egui::Context) {
+        let busy = self.busy();
         let Some(d) = self.take.as_mut() else { return };
-        let mut go = false;
+        // Enter confirms, unless it is being used inside a field.
+        let mut go = !busy && ctx.memory(|m| m.focused()).is_none() && !egui::Popup::is_any_open(ctx) && ctx.input(|i| i.key_pressed(egui::Key::Enter));
         let mut cancel = false;
         let resp = egui::Modal::new(Id::new("take")).frame(card().corner_radius(10).inner_margin(Margin::same(22))).show(ctx, |ui| {
             ui.set_width(520.0);
@@ -1257,7 +1373,7 @@ impl App {
             });
             ui.add_space(16.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if primary_button(ui, t("接管", "Take over")).clicked() {
+                if primary_button(ui, t("接管", "Take over")).clicked() && !busy {
                     go = true;
                 }
                 if button(ui, t("取消", "Cancel")).clicked() {
@@ -1267,10 +1383,11 @@ impl App {
         });
         if go {
             let d = self.take.take().unwrap();
-            match on_mta(|| takeover::take(&d.entry, d.group, d.delay, &|_| Ok(()))) {
-                Ok(it) => self.after_change(ctx, tf!("「{}」已交给 LogonLoom，下次登录由它启动", "'{}' is now started by LogonLoom", it.name), Tone::Green, None),
-                Err(e) => self.after_change(ctx, tf!("没有接管：{}", "Not taken over: {}", e), Tone::Red, None),
-            }
+            self.change(ctx, t("正在接管…", "Taking over…"), move || {
+                takeover::take(&d.entry, d.group, d.delay, &|_| Ok(()))
+                    .map(|it| tf!("「{}」已交给 LogonLoom，下次登录由它启动", "'{}' is now started by LogonLoom", it.name))
+                    .map_err(|e| tf!("没有接管：{}", "Not taken over: {}", e))
+            });
         } else if cancel || resp.should_close() {
             self.take = None;
         }
@@ -1339,6 +1456,7 @@ impl App {
             })
             .response
             .on_hover_text(t("编排策略", "Policy"));
+            ui.label(txt(tf!("最多同时启动 {} 个", "up to {} at once", managed.max_concurrency), 12.0, TEXT3));
         });
         if changed {
             let (mc, dl) = (self.managed.max_concurrency, self.managed.group_delays.get(&Group::Delayed).copied());
@@ -1355,9 +1473,7 @@ impl App {
             self.editor = Some(Editor { orig: it.clone(), item: it, is_new: true, deps: String::new(), wait_for: String::new(), ready_when: String::new(), errors: vec![] });
         }
         if launch {
-            use std::os::windows::process::CommandExt;
-            let _ = std::process::Command::new(paths::exe()).arg("--launch-managed").creation_flags(0x0800_0000).spawn();
-            self.toast(ctx, t("已开始按编排启动，结果见「启动时间线」", "Launching; see Timeline for results"), Tone::Blue, None);
+            self.launch(ctx, vec![]);
         }
         for e in self.managed.validate() {
             ui.colored_label(DANGER, e);
@@ -1553,6 +1669,7 @@ impl App {
     }
 
     fn confirm_window(&mut self, ctx: &egui::Context) {
+        let busy = self.busy();
         let Some(c) = self.confirm.as_ref() else { return };
         let mut go = false;
         let mut cancel = false;
@@ -1563,7 +1680,7 @@ impl App {
             ui.add(egui::Label::new(txt(&c.body, 13.0, TEXT2)).wrap());
             ui.add_space(18.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if danger_button(ui, &c.button).clicked() {
+                if danger_button(ui, &c.button).clicked() && !busy {
                     go = true;
                 }
                 if button(ui, t("取消", "Cancel")).clicked() {
@@ -1573,10 +1690,7 @@ impl App {
         });
         if go {
             let c = self.confirm.take().unwrap();
-            match on_mta(|| takeover::release(&c.item_id)) {
-                Ok(s) => self.after_change(ctx, s, Tone::Green, None),
-                Err(e) => self.after_change(ctx, e, Tone::Red, None),
-            }
+            self.change(ctx, t("正在释放…", "Releasing…"), move || takeover::release(&c.item_id));
         } else if cancel || resp.should_close() {
             self.confirm = None;
         }
@@ -1832,19 +1946,37 @@ fn kpi(ui: &mut egui::Ui, title: &str, value: &str, color: Color32, sub: &str) {
 
 impl App {
     fn timeline(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let arrow = self.arrow(&ctx);
         if self.runs.is_empty() {
+            let has = !self.managed.items.is_empty();
+            let mut go = false;
             page_header(ui, t("启动时间线", "Timeline"), "", |_| {});
             card().inner_margin(Margin::same(28)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical_centered(|ui| {
                     ui.label(sbt(t("还没有启动记录", "No runs yet"), 15.0, TEXT));
                     ui.label(txt(t("下次登录后，或在「启动编排」里点「立即按编排启动」，这里会画出每个程序什么时候启动、什么时候就绪。", "After the next logon (or Launch now), each program's start and ready times appear here."), 13.0, TEXT3));
+                    ui.add_space(10.0);
+                    go = button(ui, if has { t("▶  立即按编排启动", "▶  Launch now") } else { t("前往启动编排", "Open Orchestration") }).clicked();
                 });
             });
+            if go && has {
+                self.launch(&ctx, vec![]);
+            } else if go {
+                self.tab = Tab::Managed;
+            }
             return;
         }
         let label = |r: &RunSummary| format!("{} · {}", r.base_at.map(|b| b.format("%m-%d %H:%M:%S").to_string()).unwrap_or_default(), if r.base_kind == "logon" { t("登录", "logon") } else { t("手动", "manual") });
         let mut idx = self.run_idx;
+        // Only for the latest run, and only items that are still managed.
+        let retry: Vec<String> = if self.run_idx == 0 {
+            self.runs[0].last.iter().filter(|(id, s)| s.is_bad() && self.managed.items.iter().any(|i| &i.id == *id && i.enabled && !i.pending)).map(|(id, _)| id.clone()).collect()
+        } else {
+            vec![]
+        };
+        let mut do_retry = false;
         let runs = &self.runs;
         page_header(ui, t("启动时间线", "Timeline"), t("从登录（或手动开始）那一刻算起", "measured from logon, or from a manual start"), |ui| {
             egui::ComboBox::from_id_salt("run").width(220.0).selected_text(label(&runs[idx])).show_ui(ui, |ui| {
@@ -1854,7 +1986,13 @@ impl App {
                 }
             });
             ui.label(txt(t("哪一次", "Run"), 12.0, TEXT3));
+            if !retry.is_empty() {
+                do_retry = button(ui, &tf!("重试失败的 {} 项", "Retry {} failed", retry.len())).on_hover_text(t("已在运行的会跳过", "running programs are skipped")).clicked();
+            }
         });
+        if do_retry {
+            self.launch(&ctx, retry);
+        }
         if idx != self.run_idx {
             self.run_idx = idx;
             self.tl_sel = None;
@@ -1891,6 +2029,13 @@ impl App {
         let step = nice_step(max_t);
         let axis = (max_t / step).ceil() * step;
         let mut sel = self.tl_sel.clone();
+        if arrow != 0 && !ls.is_empty() {
+            let i = match sel.as_ref().and_then(|s| ls.iter().position(|l| &l.id == s)) {
+                Some(p) => (p as i32 + arrow).clamp(0, ls.len() as i32 - 1),
+                None => 0,
+            };
+            sel = Some(ls[i as usize].id.clone());
+        }
         card().inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let w = ui.available_width();
@@ -2143,10 +2288,7 @@ impl App {
             self.toast(ctx, t("已复制", "Copied"), Tone::Green, None);
         }
         if let Some(op) = undo {
-            match on_mta(|| changes::undo(&op)) {
-                Ok(s) => self.after_change(ctx, s, Tone::Green, None),
-                Err(s) => self.after_change(ctx, s, Tone::Red, None),
-            }
+            self.change(ctx, t("正在撤销…", "Undoing…"), move || changes::undo(&op));
         }
     }
 }
@@ -2260,17 +2402,13 @@ impl App {
             core::set_english(self.cfg.english);
         }
         if let Some(on) = task_toggle {
-            let r = on_mta(|| if on { takeover::install_self_task() } else { takeover::uninstall_self_task(false) });
-            match r {
-                Ok(()) => self.after_change(ctx, (if on { t("已创建登录任务", "Logon task created") } else { t("已删除登录任务", "Logon task removed") }).into(), Tone::Green, None),
-                Err(e) => self.after_change(ctx, e, Tone::Red, None),
-            }
+            self.change(ctx, t("正在修改登录任务…", "Changing the logon task…"), move || {
+                if on { takeover::install_self_task() } else { takeover::uninstall_self_task(false) }?;
+                Ok((if on { t("已创建登录任务", "Logon task created") } else { t("已删除登录任务", "Logon task removed") }).into())
+            });
         }
         if repair {
-            match on_mta(takeover::install_self_task) {
-                Ok(()) => self.after_change(ctx, t("已修复", "Repaired").into(), Tone::Green, None),
-                Err(e) => self.after_change(ctx, e, Tone::Red, None),
-            }
+            self.change(ctx, t("正在修复登录任务…", "Repairing the logon task…"), || takeover::install_self_task().map(|_| t("已修复", "Repaired").into()));
         }
     }
 }
