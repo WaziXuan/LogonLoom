@@ -96,8 +96,20 @@ pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> T {
 }
 
 /// Like `load_json`, but a file that exists and cannot be read (with no good backup) is an error,
-/// never silently an empty config.
+/// never silently an empty config. The backup (one version old) stands in only for a damaged or missing
+/// file: one that merely cannot be opened right now must not be replaced by older settings.
 pub fn try_load_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
+    for n in 0.. {
+        match File::open(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                if n >= 10 {
+                    return Err(crate::tf!("配置文件暂时打不开：{}", "config file cannot be opened: {}", format!("{}: {e}", path.display())));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            _ => break,
+        }
+    }
     let mut seen = false;
     let mut errs = vec![];
     for p in [path.to_path_buf(), bak(path)] {
@@ -147,7 +159,14 @@ pub fn save_json<T: Serialize + DeserializeOwned>(path: &Path, v: &T) -> std::io
     }
     // Only a file that still loads as this type may become the backup; never copy a damaged file over a good one.
     if fs::read_to_string(path).ok().map(|s| serde_json::from_str::<T>(&s).is_ok()).unwrap_or(false) {
-        let _ = fs::copy(path, bak(path));
+        // Through a temp file, so a crash here cannot damage the old backup.
+        let mut t2 = tmp.as_os_str().to_owned();
+        t2.push(".bak");
+        let t2 = PathBuf::from(t2);
+        if let Err(e) = fs::copy(path, &t2).and_then(|_| fs::rename(&t2, bak(path))) {
+            log(format!("cannot update the backup of {}: {e}", path.display()));
+            let _ = fs::remove_file(&t2);
+        }
     }
     let r = fs::rename(&tmp, path);
     if r.is_err() {
@@ -236,8 +255,13 @@ impl AppConfig {
         }
         load_json(&paths::config())
     }
-    pub fn save(&self) -> std::io::Result<()> {
-        save_json(&paths::config(), self)
+    /// Change one thing on the current file. An unreadable file is an error, not a reason to start from defaults.
+    pub fn update(f: impl FnOnce(&mut AppConfig)) -> Result<AppConfig, String> {
+        let _lock = NamedLock::acquire("Settings", std::time::Duration::from_secs(5))?;
+        let mut c = if paths::config().exists() { try_load_json(&paths::config())? } else { Self::load() };
+        f(&mut c);
+        save_json(&paths::config(), &c).map_err(|e| e.to_string())?;
+        Ok(c)
     }
     pub fn is_mine(&self, id: &str) -> bool {
         self.mine_ids.iter().any(|x| x == id)
@@ -408,6 +432,8 @@ pub mod procs {
         pub pid: u32,
         pub name: String,
         pub path: Option<String>,
+        /// False when Windows would not say which session it belongs to.
+        pub session_known: bool,
     }
 
     pub fn image_path(pid: u32) -> Option<String> {
@@ -452,8 +478,9 @@ pub mod procs {
             if first {
                 loop {
                     let mut ps = 0u32;
-                    if ProcessIdToSessionId(e.th32ProcessID, &mut ps).is_ok() && ps == sid {
-                        out.push(Proc { pid: e.th32ProcessID, name: from_wide(&e.szExeFile), path: None });
+                    let known = ProcessIdToSessionId(e.th32ProcessID, &mut ps).is_ok();
+                    if !known || ps == sid {
+                        out.push(Proc { pid: e.th32ProcessID, name: from_wide(&e.szExeFile), path: None, session_known: known });
                     }
                     if let Err(err) = Process32NextW(snap, &mut e) {
                         if err.code() != windows::Win32::Foundation::ERROR_NO_MORE_FILES.to_hresult() {
@@ -506,6 +533,13 @@ pub mod procs {
                 continue;
             }
             let path = image_path(p.pid);
+            if !p.session_known {
+                // Ours or another user's? Only a different path rules it out.
+                if !is_path || path.as_ref().is_none_or(|x| normalize(x) == want_path) {
+                    unknown = Some(p.pid);
+                }
+                continue;
+            }
             if !is_path {
                 p.path = path;
                 return Ok(Some(p));
@@ -534,6 +568,16 @@ pub mod procs {
         let s = if n > 0 && n < buf.len() { String::from_utf16_lossy(&buf[..n]) } else { p.to_string() };
         s.replace('/', "\\").to_lowercase()
     }
+}
+
+/// Identifies this build of the exe on disk (read once, at start): tells an old tray from a new window.
+pub fn build_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let m = fs::metadata(paths::exe()).ok();
+        let t = m.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+        format!("{t:x}-{:x}", m.map(|m| m.len()).unwrap_or(0))
+    })
 }
 
 /// Attach to the parent console (for CLI modes of a GUI-subsystem exe).

@@ -349,6 +349,10 @@ pub trait Launcher: Send + Sync {
     /// Ok(Some) running · Ok(None) not running (or no way to match, e.g. a script without a match rule) ·
     /// Err could not tell — the coordinator then refuses to launch rather than risk a second copy.
     fn find_running(&self, item: &ManagedItem) -> Result<Option<(u32, String)>, String>;
+    /// Will Windows itself also start this program at logon (its original entry is on again)?
+    fn windows_starts(&self, _item: &ManagedItem) -> bool {
+        false
+    }
 }
 
 pub trait Checker: Send + Sync {
@@ -381,6 +385,12 @@ pub fn launch_lock(it: &ManagedItem, wait: Duration) -> Result<core::NamedLock, 
 }
 
 impl Launcher for SilentLauncher {
+    fn windows_starts(&self, item: &ManagedItem) -> bool {
+        let Some(o) = &item.origin else { return false };
+        // An unreadable switch counts as on: waiting a little costs less than two copies.
+        crate::changes::read_like(&o.original).map(|s| s.is_enabled()).unwrap_or(true) && inventory::entry_exists(&o.entry_id, &o.location, &o.value_name) != Some(false)
+    }
+
     fn find_running(&self, item: &ManagedItem) -> Result<Option<(u32, String)>, String> {
         if item.target.kind == TargetKind::Task && item.running_match.trim().is_empty() {
             return Ok(tasks::is_running(&item.target.path)?.then(|| (0, item.target.path.clone())));
@@ -640,6 +650,8 @@ pub struct Coordinator {
     pub recheck_config: bool,
     /// Pauses before trying again when a launch itself failed (nothing was started).
     pub retry_waits: Vec<Duration>,
+    /// At logon, when Windows will also start the program: how long to leave it to Windows first.
+    pub windows_grace: Duration,
 }
 
 /// How one launch attempt ended: settled (with the result for dependents), or the launch call failed.
@@ -670,6 +682,7 @@ impl Coordinator {
             ready: Arc::new((Mutex::new(HashMap::new()), Condvar::new())), slots: Arc::new((Mutex::new((slots, Default::default())), Condvar::new())),
             cancel: Arc::new(AtomicBool::new(false)), poll_min: Duration::from_millis(500), poll_max: Duration::from_secs(2), on_event: None, recheck_config: true,
             retry_waits: vec![Duration::from_secs(2), Duration::from_secs(8)],
+            windows_grace: Duration::from_secs(if trigger == "autostart" { 60 } else { 0 }),
         }
     }
 
@@ -747,7 +760,9 @@ impl Coordinator {
             None => cancelled(t("已经不在编排里（被释放或删除）", "no longer managed (released or removed)")),
             Some(x) if !x.enabled => cancelled(t("已被暂停", "paused meanwhile")),
             Some(x) if x.pending => cancelled(t("接管或释放还没完成", "take-over or release in progress")),
-            Some(x) if serde_json::to_string(&x.target).ok() != serde_json::to_string(&it.target).ok() => cancelled(t("启动目标刚被改过，请重新运行", "its target was just edited; run again")),
+            Some(x) if serde_json::to_string(&x.target).ok() != serde_json::to_string(&it.target).ok() => {
+                Err((ItemState::Blocked, t("启动目标刚被改过，这次没有启动，请再启动一次", "its target was just edited; not started this time, launch it again").into()))
+            }
             _ => Ok(()),
         }
     }
@@ -860,14 +875,30 @@ impl Coordinator {
         }
 
         // 4. Launch. Cheap early check first (no slot needed when it already runs) ...
-        if it.skip_if_running {
+        // (Always: an old "skip if running = off" setting is ignored, a second copy is never wanted.)
+        {
             // "Cannot tell" right after logon is usually momentary: ask again a few times before giving up.
             let mut found = self.launcher.find_running(it);
             for _ in 0..5 {
-                if found.is_ok() || !self.sleep_until(Instant::now() + Duration::from_secs(1)) {
+                let next = Instant::now() + Duration::from_secs(1);
+                if found.is_ok() || next >= deadline || !self.sleep_until(next) {
                     break;
                 }
                 found = self.launcher.find_running(it);
+            }
+            // The program switched its Windows autostart on again before the last sign-out: Explorer is about
+            // to start it, and knows nothing of our locks. Let it, and step in only when it does not.
+            if matches!(found, Ok(None)) && !self.windows_grace.is_zero() && self.launcher.windows_starts(it) {
+                let now = Instant::now();
+                let until = now + self.windows_grace.min(deadline.saturating_duration_since(now) / 2);
+                self.emit(it, ItemState::WaitingCondition, t("它的 Windows 自启又被打开了，先等 Windows 启动它", "its Windows entry is on again; leaving it to Windows first"), None);
+                while matches!(found, Ok(None)) && Instant::now() < until {
+                    if !self.sleep_until(Instant::now() + Duration::from_millis(500)) {
+                        self.emit(it, ItemState::Cancelled, "", None);
+                        return false;
+                    }
+                    found = self.launcher.find_running(it);
+                }
             }
             match found {
                 Ok(Some((pid, path))) => {
@@ -882,10 +913,8 @@ impl Coordinator {
             }
         }
         // Right after logon a launch can fail for a moment (a drive not mounted yet, a file still locked).
-        // Each attempt checks again under the lock that the program does not run. A task or a shell-opened
-        // shortcut that is not checked for a running copy gets one attempt only.
-        let may_retry = it.skip_if_running || matches!(it.target.kind, TargetKind::Exe | TargetKind::Script);
-        let mut waits = self.retry_waits.iter().filter(|_| may_retry);
+        // Each attempt checks again under the lock that the program does not run.
+        let mut waits = self.retry_waits.iter();
         loop {
             match self.attempt(it, deadline, timeout) {
                 Attempt::Settled(ok) => return ok,
@@ -894,6 +923,10 @@ impl Coordinator {
                         self.emit(it, ItemState::Launching, tf!("没有启动成功，{:.0} 秒后重试：{}", "launch failed, trying again in {:.0} s: {}", w.as_secs_f64(), e), None);
                         if !self.sleep_until(Instant::now() + *w) {
                             self.emit(it, ItemState::Cancelled, "", None);
+                            return false;
+                        }
+                        // What it waits for may have gone away meanwhile.
+                        if !it.wait_for.is_empty() && !self.wait_conditions(it, &it.wait_for, deadline, ItemState::WaitingCondition) {
                             return false;
                         }
                     }
@@ -914,7 +947,7 @@ impl Coordinator {
         }
         // ... then the cross-process launch lock, and check again under it: a manual "launch now", a CLI run
         // and the logon run can never both start the same program.
-        let left = deadline.saturating_duration_since(Instant::now()).clamp(Duration::from_secs(1), Duration::from_secs(60));
+        let left = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(60));
         let lock = match launch_lock(it, left) {
             Ok(l) => l,
             Err(e) => {
@@ -929,7 +962,7 @@ impl Coordinator {
             self.emit(it, state, why, None);
             return Settled(false);
         }
-        if it.skip_if_running {
+        {
             match self.launcher.find_running(it) {
                 Ok(Some((pid, path))) => {
                     drop(lock);
@@ -945,6 +978,17 @@ impl Coordinator {
                     return Settled(false);
                 }
             }
+        }
+        let cancelled = self.cancel.load(Ordering::Relaxed);
+        if cancelled || Instant::now() >= deadline {
+            drop(lock);
+            self.give_slot();
+            if cancelled {
+                self.emit(it, ItemState::Cancelled, "", None);
+            } else {
+                self.emit(it, ItemState::TimedOut, t("轮到它时已经超过时限，没有启动", "its turn came after the time limit; not started"), None);
+            }
+            return Settled(false);
         }
         self.emit(it, ItemState::Launching, "", None);
         let r = self.launcher.launch(it);

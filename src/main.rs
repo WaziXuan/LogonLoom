@@ -62,8 +62,9 @@ fn main() {
         }
         "--launch-managed" => {
             core::attach_console();
-            let only: Vec<String> = args[1..].to_vec();
-            match launch_now(if only.is_empty() { None } else { Some(only) }) {
+            let run_id = args[1..].iter().find_map(|a| a.strip_prefix("--run-id=")).map(str::to_string);
+            let only: Vec<String> = args[1..].iter().filter(|a| !a.starts_with("--run-id=")).cloned().collect();
+            match launch_now(if only.is_empty() { None } else { Some(only) }, run_id) {
                 Ok(s) if s.last.values().any(|x| x.is_bad()) => 2,
                 Ok(_) => 0,
                 Err(e) => {
@@ -115,10 +116,19 @@ fn cli_check() -> i32 {
         }
         Ok(m) => {
             for it in &m.items {
+                let known = !it.running_match.trim().is_empty() || it.target.kind == orchestrate::TargetKind::Task || orchestrate::resolve_exe(&it.target).is_some_and(|x| !core::procs::is_generic_host(&x));
                 let run = match orchestrate::SilentLauncher.find_running(it) {
                     Ok(Some((pid, path))) => format!("running pid {pid}  {path}"),
-                    Ok(None) => "not running".into(),
-                    Err(e) => format!("unknown: {e}"),
+                    Ok(None) if !known => "cannot be recognised (a script; add a match rule)".into(),
+                    Ok(None) => {
+                        // A task may simply have finished.
+                        bad |= it.enabled && it.target.kind != orchestrate::TargetKind::Task;
+                        "not running".into()
+                    }
+                    Err(e) => {
+                        bad |= it.enabled;
+                        format!("unknown: {e}")
+                    }
                 };
                 let win = match it.origin.as_ref().map(|o| changes::read_like(&o.original)) {
                     None => "custom item".into(),
@@ -127,13 +137,16 @@ fn cli_check() -> i32 {
                         "Windows entry ON (would start twice)".into()
                     }
                     Some(Ok(_)) => "Windows entry off".to_string(),
-                    Some(Err(e)) => format!("Windows entry unreadable: {e}"),
+                    Some(Err(e)) => {
+                        bad = true;
+                        format!("Windows entry unreadable: {e}")
+                    }
                 };
                 bad |= it.pending;
                 println!("{}  enabled={} pending={}  {run}  |  {win}", it.name, it.enabled, it.pending);
                 for c in &it.ready_when {
                     let (ok, d) = orchestrate::NetChecker.check(c, std::time::Duration::from_secs(8));
-                    bad |= !ok;
+                    bad |= !ok && it.enabled;
                     println!("  {} {c}  {d}", if ok { "ok  " } else { "FAIL" });
                 }
             }
@@ -240,13 +253,16 @@ fn cli_take(a: &[String]) -> Result<(), String> {
 }
 
 /// Manual start, base = now. Used by the CLI and by the tray menu.
-pub fn launch_now(only: Option<Vec<String>>) -> Result<orchestrate::RunSummary, String> {
+pub fn launch_now(only: Option<Vec<String>>, run_id: Option<String>) -> Result<orchestrate::RunSummary, String> {
     let m = orchestrate::ManagedConfig::try_load()?;
     let ids: Option<Vec<String>> = match only {
         None => None,
         Some(o) => Some(o.iter().map(|k| m.resolve(k).map(|i| i.id.clone()).ok_or_else(|| format!("no managed item '{k}'"))).collect::<Result<_, _>>()?),
     };
     let c = Arc::new(orchestrate::Coordinator::new(m, Arc::new(orchestrate::SilentLauncher), Arc::new(orchestrate::NetChecker), chrono::Local::now(), "manual", "launch-managed"));
+    if let Some(id) = run_id {
+        c.summary.lock().unwrap().run_id = id;
+    }
     let s = c.run(ids.as_deref());
     orchestrate::persist(&s);
     for e in &s.events {

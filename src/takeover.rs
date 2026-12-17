@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::changes::{self, Action, Switch, Verdict};
 use crate::core::{self, paths, t};
-use crate::inventory::{NativeState, SourceKind, StartupEntry};
+use crate::inventory::{entry_exists, NativeState, SourceKind, StartupEntry};
 use crate::orchestrate::{launch_lock, resolve_exe, Group, ManagedConfig, ManagedItem, Origin, Target, TargetKind};
 use crate::tasks;
 use crate::tf;
@@ -141,8 +141,23 @@ pub fn release(item_id: &str) -> Result<String, String> {
     if verdict == Verdict::Conflict {
         return Err(tf!("原入口在接管后被别的程序改过（现在 {}），为避免覆盖没有释放。", "The original entry was changed after take-over (now {}); not released.", now.describe()));
     }
+    // The entry itself may be gone (program updated or reinstalled). Then its switch means nothing and
+    // Windows would not start the program: keep the item, as a custom one that can simply be removed.
+    if o.original.is_enabled() && entry_exists(&o.entry_id, &o.location, &o.value_name) == Some(false) {
+        ManagedConfig::update(|cfg| {
+            let i = cfg.items.iter_mut().find(|i| i.id == item.id).ok_or(t("找不到这一项", "item not found"))?;
+            i.origin = None;
+            i.auto_reclaim = false;
+            Ok(())
+        })?;
+        return Err(t("Windows 里原来的自启项已经不在了，没法交还。它改成了自定义项目，仍由 LogonLoom 启动；不想要的话再点「删除」。", "The original Windows entry no longer exists, so there is nothing to hand back to. It is now a custom item, still started by LogonLoom; Remove it if you do not want it.").into());
+    }
     // Phase 1: pending — no run will launch it from now on.
     ManagedConfig::update(|cfg| {
+        // Again under the config lock: the editor may have added one meanwhile (it refuses pending items).
+        if cfg.items.iter().any(|x| x.id != item.id && x.depends_on.iter().any(|d| d == &item.id || d.eq_ignore_ascii_case(&item.name))) {
+            return Err(t("刚有别的项目依赖了它，没有释放", "another item just came to depend on it; not released").into());
+        }
         let i = cfg.items.iter_mut().find(|i| i.id == item.id).ok_or(t("找不到这一项", "item not found"))?;
         i.pending = true;
         i.releasing = true;
@@ -161,9 +176,6 @@ pub fn release(item_id: &str) -> Result<String, String> {
                 cfg.items.retain(|i| i.id != item.id);
                 Ok(())
             })?;
-            if o.original.is_enabled() && o.location.to_lowercase().ends_with(".lnk") && !std::path::Path::new(&o.location).exists() {
-                return Ok(tf!("{} 但原来的快捷方式已经不在了，Windows 不会启动它：{}", "{} But the original shortcut is gone, so Windows will not start it: {}", m, o.location));
-            }
             Ok(m)
         }
         Err(e) => {
@@ -202,7 +214,16 @@ pub fn recover() -> Vec<String> {
             // Read once; judge and store the same value.
             let now = it.origin.as_ref().map(|o| changes::read_like(&o.original));
             let was_on = it.origin.as_ref().is_some_and(|o| o.original.is_enabled());
+            let gone = it.origin.as_ref().is_some_and(|o| entry_exists(&o.entry_id, &o.location, &o.value_name) == Some(false));
             match now {
+                Some(Ok(_)) if gone && was_on => {
+                    notes.push(tf!("「{}」：Windows 里原来的自启项已经不在了，改为自定义项目，仍由 LogonLoom 启动", "'{}': its Windows entry no longer exists; kept as a custom item", it.name));
+                    it.origin = None;
+                    it.auto_reclaim = false;
+                    it.pending = false;
+                    it.releasing = false;
+                    keep.push(it);
+                }
                 Some(Ok(s)) if it.releasing && !s.is_enabled() && !was_on => {
                     notes.push(tf!("「{}」：释放已完成（原入口本来就是关的）", "'{}': release completed (the entry was off from the start)", it.name));
                 }

@@ -246,27 +246,31 @@ pub fn undo(op_id: &str) -> Result<String, String> {
     let now = read_like(&rec.after)?;
     let verdict = judge(&rec.before, &rec.after, &now);
     // Undoing an auto-reclaim hands starting back to Windows, so LogonLoom must stop starting the item
-    // too (and stop reclaiming it) — otherwise both would start it. Paused first: never two starters.
-    if rec.action == Action::AutoReclaim && verdict != Verdict::Conflict {
-        if let Some(mid) = rec.managed_item.as_deref() {
-            crate::orchestrate::ManagedConfig::update(|c| {
-                if let Some(i) = c.items.iter_mut().find(|i| i.id == mid) {
-                    i.auto_reclaim = false;
-                    i.enabled = false;
-                }
-                Ok(())
-            })?;
-        }
-    }
+    // too (and stop reclaiming it). Windows first: cut short in between, both are on, which a logon run
+    // recognises (it leaves the program to Windows) and auto-reclaim tidies up. The other order could
+    // leave nobody to start it.
+    let pause = || -> Result<(), String> {
+        let Some(mid) = rec.managed_item.as_deref().filter(|_| rec.action == Action::AutoReclaim) else { return Ok(()) };
+        crate::orchestrate::ManagedConfig::update(|c| {
+            if let Some(i) = c.items.iter_mut().find(|i| i.id == mid) {
+                i.auto_reclaim = false;
+                i.enabled = false;
+            }
+            Ok(())
+        })
+        .map(|_| ())
+        .map_err(|e| tf!("Windows 自启已恢复，但没能暂停 LogonLoom 里的这一项：{}", "The Windows entry is back on, but the LogonLoom item could not be paused: {}", e))
+    };
     match verdict {
         Verdict::Conflict => Err(tf!("这个开关之后被别的程序改过（现在是 {}），为避免覆盖没有撤销。", "Changed by something else since (now {}); not undone.", now.describe())),
         Verdict::AlreadyRestored => {
             write(&rec.entry_id, &rec.entry_name, &rec.source, Action::Undo, now.clone(), now, rec.managed_item.as_deref(), Some(&rec.op_id), t("已是原状态", "already original"))?;
+            pause()?;
             Ok(t("已经是修改前的状态了。", "Already in the original state.").into())
         }
         Verdict::Restore => {
-
             write(&rec.entry_id, &rec.entry_name, &rec.source, Action::Undo, now, rec.before.clone(), rec.managed_item.as_deref(), Some(&rec.op_id), "")?;
+            pause()?;
             Ok(if rec.action == Action::AutoReclaim { t("已撤销：改由 Windows 启动，LogonLoom 里的这一项已暂停。", "Undone: Windows starts it again; the LogonLoom item is paused.") } else { t("已撤销。", "Undone.") }.into())
         }
     }

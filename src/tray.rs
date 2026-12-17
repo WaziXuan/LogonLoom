@@ -34,8 +34,78 @@ fn hwnd() -> HWND {
     HWND(HWND_RAW.load(Ordering::SeqCst) as _)
 }
 
+/// Runs in progress: leaving the tray waits for them, so no program is left out.
+static RUNS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(vec![]);
+const COPY_NOTE: usize = 0x4C4C_0001;
+
+/// Title of the hidden tray window; names the build so a newer window can tell an old tray.
+/// Not "LogonLoom": the window process looks its own window up by that title.
+fn tray_title() -> String {
+    format!("LogonLoom tray {}", core::build_id())
+}
+
+/// The running tray of this session: (window, is it the same build as this process?).
+pub fn find_tray() -> Option<(HWND, bool)> {
+    let class = core::wide("LogonLoomTray");
+    unsafe {
+        let h = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()).ok()?;
+        let mut buf = [0u16; 128];
+        let _ = GetWindowTextW(h, &mut buf);
+        Some((h, core::from_wide(&buf) == tray_title()))
+    }
+}
+
+/// For the window, on the user's click: ask the tray to leave (it finishes a run first) and start this build.
+pub fn restart_tray() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    if let Some((h, _)) = find_tray() {
+        unsafe { PostMessageW(Some(h), WM_COMMAND, WPARAM(ID_EXIT), LPARAM(0)) }.map_err(|e| e.to_string())?;
+        let until = Instant::now() + Duration::from_secs(180);
+        while find_tray().is_some() {
+            if Instant::now() > until {
+                return Err(t("旧托盘还没有退出（可能还在启动程序），稍后再试", "The old tray has not left yet (it may still be launching); try again later").into());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    std::process::Command::new(paths::exe()).arg("--tray").creation_flags(0x0800_0000).spawn().map(|_| ()).map_err(|e| e.to_string())?;
+    // Its window appears within a moment; report success only then.
+    for _ in 0..50 {
+        if find_tray().is_some_and(|(_, same)| same) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(t("新托盘没有启动成功，请从开始菜单或安装目录打开 LogonLoom", "The new tray did not start; open LogonLoom again").into())
+}
+
+/// Let the tray of this session show the message (a logon run done by a second process has no tray icon).
+fn hand_over(title: &str, text: &str) -> bool {
+    use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+    let w: Vec<u16> = format!("{title}\0{text}").encode_utf16().collect();
+    let cd = COPYDATASTRUCT { dwData: COPY_NOTE, cbData: (w.len() * 2) as u32, lpData: w.as_ptr() as *mut _ };
+    for _ in 0..20 {
+        if let Some((h, _)) = find_tray() {
+            let mut res = 0usize;
+            unsafe { SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(0), LPARAM(&cd as *const _ as isize), SMTO_ABORTIFHUNG, 3000, Some(&mut res)) };
+            return res == 1;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    false
+}
+
 /// Show a balloon notification from any thread.
 pub fn notify(title: &str, text: &str) {
+    if HWND_RAW.load(Ordering::SeqCst) == 0 {
+        if !hand_over(title, text) {
+            // No tray that can show it: a plain message box is better than silence.
+            let (a, b) = (core::wide(title), core::wide(text));
+            unsafe { MessageBoxW(None, PCWSTR(b.as_ptr()), PCWSTR(a.as_ptr()), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND) };
+        }
+        return;
+    }
     *BALLOON.lock().unwrap() = Some((title.to_string(), text.to_string()));
     unsafe {
         let _ = PostMessageW(Some(hwnd()), WM_BALLOON, WPARAM(0), LPARAM(0));
@@ -43,6 +113,9 @@ pub fn notify(title: &str, text: &str) {
 }
 
 fn set_tip(s: String) {
+    if HWND_RAW.load(Ordering::SeqCst) == 0 {
+        return;
+    }
     *TIP.lock().unwrap() = s;
     unsafe {
         let _ = PostMessageW(Some(hwnd()), WM_TIP, WPARAM(0), LPARAM(0));
@@ -91,9 +164,7 @@ pub fn run(autostart: bool) -> i32 {
     for n in changes::recover_pending() {
         core::log(format!("recovered: {n}"));
     }
-    for n in crate::takeover::recover() {
-        notify(t("已补完中断的接管/释放", "Finished an interrupted take-over/release"), &n);
-    }
+    let recovered = crate::takeover::recover();
     if let Err(e) = create_window() {
         core::log(format!("tray window failed: {e}"));
         if autostart {
@@ -101,8 +172,11 @@ pub fn run(autostart: bool) -> i32 {
         }
         return 1;
     }
+    if !recovered.is_empty() {
+        notify(t("已补完中断的接管/释放", "Finished an interrupted take-over/release"), &recovered.join("\n"));
+    }
     if autostart {
-        std::thread::spawn(autostart_run);
+        RUNS.lock().unwrap().push(std::thread::spawn(autostart_run));
     }
 
     std::thread::spawn(monitor);
@@ -126,6 +200,11 @@ pub fn run(autostart: bool) -> i32 {
         }
     }
     remove_icon();
+    let runs: Vec<_> = std::mem::take(&mut *RUNS.lock().unwrap());
+    for r in runs.into_iter().filter(|r| !r.is_finished()) {
+        core::log("tray leaves after the run in progress");
+        let _ = r.join();
+    }
     0
 }
 
@@ -231,8 +310,7 @@ fn create_window() -> windows::core::Result<()> {
         let class = core::wide("LogonLoomTray");
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst.into(), lpszClassName: PCWSTR(class.as_ptr()), ..Default::default() };
         RegisterClassW(&wc);
-        // Not "LogonLoom": the window process looks its own window up by that title.
-        let title = core::wide("LogonLoom tray");
+        let title = core::wide(&tray_title());
         let h = CreateWindowExW(WINDOW_EX_STYLE(0), PCWSTR(class.as_ptr()), PCWSTR(title.as_ptr()), WINDOW_STYLE(0), 0, 0, 0, 0, None, None, Some(hinst.into()), None)?;
         HWND_RAW.store(h.0 as isize, Ordering::SeqCst);
         let tc = core::wide("TaskbarCreated");
@@ -324,13 +402,16 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 match wp.0 & 0xffff {
                     ID_OPEN => spawn_ui(),
                     ID_LAUNCH => {
-                        std::thread::spawn(|| {
+                        let h = std::thread::spawn(|| {
                             tasks_com();
-                            match crate::launch_now(None) {
+                            match crate::launch_now(None, None) {
                                 Ok(s) => report_run(&s),
                                 Err(e) => notify(t("没有启动", "Not launched"), &e),
                             }
                         });
+                        let mut runs = RUNS.lock().unwrap();
+                        runs.retain(|r| !r.is_finished());
+                        runs.push(h);
                     }
                     ID_RESCAN => {
                         std::thread::spawn(|| {
@@ -345,6 +426,19 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     _ => {}
                 }
                 LRESULT(0)
+            }
+            WM_COPYDATA => {
+                use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+                let cd = &*(lp.0 as *const COPYDATASTRUCT);
+                if cd.dwData != COPY_NOTE || cd.lpData.is_null() || cd.cbData > 64 * 1024 {
+                    return LRESULT(0);
+                }
+                let b = std::slice::from_raw_parts(cd.lpData as *const u8, cd.cbData as usize);
+                let w: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                let s = String::from_utf16_lossy(&w);
+                let (title, text) = s.split_once('\0').unwrap_or(("LogonLoom", &s));
+                notify(title, text);
+                LRESULT(1)
             }
             WM_BALLOON => {
                 if let Some((title, text)) = BALLOON.lock().unwrap().take() {

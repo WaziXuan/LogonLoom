@@ -123,6 +123,7 @@ struct FakeLauncher {
     running: Vec<String>,
     active: AtomicUsize,
     peak: AtomicUsize,
+    polls: AtomicUsize,
     hold: Duration,
 }
 
@@ -141,7 +142,15 @@ impl Launcher for FakeLauncher {
         if self.fail.contains(&item.name) { Err("boom".into()) } else { Ok(Launched { pid: Some(1), how: "fake".into() }) }
     }
     fn find_running(&self, item: &ManagedItem) -> Result<Option<(u32, String)>, String> {
+        if item.name == "win-starts" {
+            // "Windows" starts it a moment later.
+            let n = self.polls.fetch_add(1, Ordering::SeqCst);
+            return Ok((n >= 1).then(|| (43, item.name.clone())));
+        }
         Ok(self.running.contains(&item.name).then(|| (42, item.name.clone())))
+    }
+    fn windows_starts(&self, item: &ManagedItem) -> bool {
+        item.name.starts_with("win-")
     }
 }
 
@@ -190,18 +199,21 @@ fn orchestrate(t: &mut T) {
     half.pending = true;
     let flaky = item("flaky", Group::Low, 0, &[]);
     let after_flaky = item("after-flaky", Group::Low, 0, &["flaky"]);
-    let mut flaky_task = item("flaky-task", Group::Low, 0, &[]);
-    flaky_task.target.kind = TargetKind::Task;
-    flaky_task.skip_if_running = false;
-    cfg.items = vec![steam, rc, clash, watt, broken, after_broken, never, already, off, half, flaky, after_flaky, flaky_task];
+    // Windows will start this one too: left to Windows, launched only when that does not happen.
+    let both = item("win-starts", Group::Low, 0, &[]);
+    let both_not = item("win-fails", Group::Low, 0, &[]);
+    let mut old_flag = item("already-noskip", Group::Medium, 0, &[]);
+    old_flag.skip_if_running = false;
+    cfg.items = vec![steam, rc, clash, watt, broken, after_broken, never, already, off, half, flaky, after_flaky, both, both_not, old_flag];
 
-    let fl = Arc::new(FakeLauncher { log: Mutex::new(vec![]), fail: vec!["broken".into()], running: vec!["already".into()], active: AtomicUsize::new(0), peak: AtomicUsize::new(0), hold: Duration::from_millis(150) });
+    let fl = Arc::new(FakeLauncher { log: Mutex::new(vec![]), fail: vec!["broken".into()], running: vec!["already".into(), "already-noskip".into()], polls: AtomicUsize::new(0), active: AtomicUsize::new(0), peak: AtomicUsize::new(0), hold: Duration::from_millis(150) });
     let fc = Arc::new(FakeChecker { calls: AtomicUsize::new(0), after: 2 });
     let start = Instant::now();
     let mut co = Coordinator::new(cfg, fl.clone(), fc, chrono::Local::now(), "manual", "selftest");
     co.poll_min = Duration::from_millis(50);
     co.poll_max = Duration::from_millis(100);
     co.recheck_config = false;
+    co.windows_grace = Duration::from_millis(1200);
     co.retry_waits = vec![Duration::from_millis(50), Duration::from_millis(100)];
     let co = Arc::new(co);
     let s = co.run(None);
@@ -209,7 +221,9 @@ fn orchestrate(t: &mut T) {
     let tries = |n: &str| log.iter().filter(|x| x.0 == n).count();
     t.check("a launch that fails twice is retried and starts", tries("flaky") == 3, tries("flaky"));
     t.check("…a permanent failure stops after three attempts", tries("broken") == 3, tries("broken"));
-    t.check("…an item that cannot be checked for a running copy is tried once", tries("flaky-task") == 1, tries("flaky-task"));
+    t.check("its Windows entry is on again: left to Windows, not started twice", tries("win-starts") == 0, tries("win-starts"));
+    t.check("…and started by us when Windows does not", tries("win-fails") == 1, tries("win-fails"));
+    t.check("a running program is never started again, whatever the old setting says", tries("already-noskip") == 0, tries("already-noskip"));
     let at = |n: &str| log.iter().find(|(x, _)| x == n).map(|(_, i)| i.duration_since(start).as_secs_f64());
     let last = |n: &str| s.last.values().zip(s.last.keys()).find(|(_, k)| co.summary.lock().unwrap().events.iter().any(|e| &e.item_id == *k && e.item_name == n)).map(|(v, _)| *v);
     let state = |n: &str| last(n);
@@ -342,6 +356,17 @@ fn system(t: &mut T, tmp: &Path) {
             t.check("…and it is still disabled after release", approved::parse(approved::read(&aref).as_deref()) == NativeState::Disabled, "");
         } else {
             t.check("take over disabled entry", false, "failed");
+        }
+        // The Run value disappears while the program is managed: nothing to hand back to, so it stays ours.
+        let _ = ManagedConfig::default().save();
+        let _ = approved::write(&aref, None);
+        let e = find().unwrap();
+        if let Ok(it) = takeover::take_inner(&e, Group::High, 0, &|_| Ok(()), false) {
+            let _ = run.delete_value(name);
+            let r = takeover::release(&it.id);
+            let items = ManagedConfig::load().items;
+            t.check("release with the Windows entry gone keeps the item", r.is_err() && items.len() == 1 && items[0].origin.is_none() && !items[0].pending && items[0].enabled, (&r, items.len()));
+            run.set_value(name, &format!("\"{target}\" /?")).unwrap();
         }
         // Crash recovery: leave an item half done in each direction and see who ends up starting it.
         // (direction, entry originally on, entry now on) -> still managed?

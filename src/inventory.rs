@@ -357,6 +357,25 @@ fn scan_run(r: &mut ScanResult) {
     }
 }
 
+/// Is the autostart entry itself (Run value, file in a Startup folder) still there?
+/// Its on/off switch can outlive it, and "no switch" would read as "on". None = cannot tell / other kinds.
+pub fn entry_exists(entry_id: &str, location: &str, value_name: &str) -> Option<bool> {
+    let found = |r: std::io::Result<()>| match r {
+        Ok(()) => Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    };
+    if entry_id.starts_with("folder:") {
+        return found(std::fs::metadata(location).map(|_| ()));
+    }
+    let (hive, path) = location.split_once('\\')?;
+    let view = match entry_id.strip_prefix("run:")?.split(':').nth(1)? {
+        "32" => KEY_WOW64_32KEY,
+        _ => KEY_WOW64_64KEY,
+    };
+    found(hkey(hive == "HKLM").open_subkey_with_flags(path, KEY_READ | view).and_then(|k| k.get_raw_value(value_name).map(|_| ())))
+}
+
 fn scan_folders(r: &mut ScanResult) {
     let user = known_folder(true);
     let common = known_folder(false);

@@ -570,6 +570,8 @@ struct App {
     jobs: Vec<Job>,
     /// The selection was moved by the keyboard: bring it into view.
     scroll_sel: bool,
+    /// The running tray is another build (the exe was updated under it).
+    tray_old: bool,
 }
 
 impl App {
@@ -607,6 +609,7 @@ impl App {
             shot: shot.map(|dir| Shot { dir, idx: 0, frames: 0, waiting: false }),
             jobs: vec![],
             scroll_sel: false,
+            tray_old: false,
         };
         a.refresh_all(ctx, false);
         a
@@ -614,6 +617,7 @@ impl App {
 
     fn refresh_all(&mut self, ctx: &egui::Context, verify: bool) {
         self.managed = ManagedConfig::load();
+        self.tray_old = crate::tray::find_tray().is_some_and(|(_, same)| !same);
         self.runs = orchestrate::recent_runs(30);
         self.run_idx = self.run_idx.min(self.runs.len().saturating_sub(1));
         self.history = changes::history();
@@ -661,6 +665,9 @@ impl App {
 
     /// Run `f` on a worker thread in the COM multithreaded apartment, then `done` back in the window.
     fn work<R: Send + 'static>(&mut self, ctx: &egui::Context, label: String, writes: bool, f: impl FnOnce() -> R + Send + 'static, done: impl FnOnce(&mut App, &egui::Context, R) + Send + 'static) {
+        if writes && self.old_tray(ctx) {
+            return;
+        }
         if writes && self.busy() {
             self.toast(ctx, t("上一个改动还没完成，请稍等", "The previous change is still in progress"), Tone::Yellow, None);
             return;
@@ -677,6 +684,16 @@ impl App {
             *WRITER.lock().unwrap() = Some(h);
         }
         self.jobs.push(Job { label, writes, rx });
+    }
+
+    /// A tray of another build does not share all locks and fields with this window: nothing is changed
+    /// or launched next to it.
+    fn old_tray(&mut self, ctx: &egui::Context) -> bool {
+        self.tray_old = crate::tray::find_tray().is_some_and(|(_, same)| !same);
+        if self.tray_old {
+            self.toast(ctx, t("托盘还在运行另一个版本，先点上面的「重启托盘」", "The tray runs another version; click Restart tray first"), Tone::Yellow, None);
+        }
+        self.tray_old
     }
 
     fn finish_jobs(&mut self, ctx: &egui::Context) {
@@ -705,18 +722,26 @@ impl App {
     /// Launch all managed items (or only these), in a process of its own so closing the window does not stop it.
     fn launch(&mut self, ctx: &egui::Context, ids: Vec<String>) {
         use std::os::windows::process::CommandExt;
+        if self.old_tray(ctx) {
+            return;
+        }
         if self.jobs.iter().any(|j| !j.writes) {
             self.toast(ctx, t("上一次启动还没结束", "The previous run has not finished"), Tone::Yellow, None);
             return;
         }
-        match std::process::Command::new(paths::exe()).arg("--launch-managed").args(ids).creation_flags(0x0800_0000).spawn() {
+        let run_id = format!("{}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"), &core::new_id()[..6]);
+        match std::process::Command::new(paths::exe()).arg("--launch-managed").arg(format!("--run-id={run_id}")).args(ids).creation_flags(0x0800_0000).spawn() {
             Ok(mut child) => {
                 self.toast(ctx, t("已开始按编排启动，结果见「启动时间线」", "Launching; see Timeline for results"), Tone::Blue, None);
-                self.work(ctx, t("正在按编排启动…", "Launching…").into(), false, move || child.wait().is_ok_and(|s| s.success()), |a, ctx, ok| {
-                    a.run_idx = 0;
+                self.work(ctx, t("正在按编排启动…", "Launching…").into(), false, move || child.wait().is_ok_and(|s| s.success()), move |a, ctx, ok| {
+                    a.runs = orchestrate::recent_runs(30);
                     a.tl_sel = None;
-                    let bad = a.runs_reload();
-                    if !ok || bad > 0 {
+                    a.run_idx = 0;
+                    match a.runs.iter().position(|r| r.run_id == run_id) {
+                        Some(i) => a.run_idx = i,
+                        None => return a.toast(ctx, t("这次启动没有留下记录，详情见日志", "This run left no record; see the log"), Tone::Red, None),
+                    }
+                    if !ok {
                         a.toast(ctx, t("有程序没有启动成功，见「启动时间线」", "Some programs did not start; see Timeline"), Tone::Red, None);
                     } else {
                         a.toast(ctx, t("启动完成", "Launch finished"), Tone::Green, None);
@@ -727,11 +752,16 @@ impl App {
         }
     }
 
-    /// Reload the run records; returns how many items of the latest run went wrong.
-    fn runs_reload(&mut self) -> usize {
-        self.runs = orchestrate::recent_runs(30);
-        self.run_idx = self.run_idx.min(self.runs.len().saturating_sub(1));
-        self.runs.first().map(|r| r.last.values().filter(|s| s.is_bad()).count()).unwrap_or(0)
+    /// Save one setting; on failure the window shows what is really on disk.
+    fn set_cfg(&mut self, ctx: &egui::Context, f: impl FnOnce(&mut AppConfig)) {
+        match AppConfig::update(f) {
+            Ok(c) => self.cfg = c,
+            Err(e) => {
+                self.cfg = AppConfig::load();
+                self.toast(ctx, tf!("没有保存：{}", "Not saved: {}", e), Tone::Red, None);
+            }
+        }
+        core::set_english(self.cfg.english);
     }
 
     /// ↑ / ↓ as -1 / +1, unless a dialog is open or something other than the search box has the focus.
@@ -751,7 +781,7 @@ impl App {
     /// Ctrl+F search · F5 / Ctrl+R rescan · Ctrl+1..5 pages · Esc closes the detail panel, then clears the search.
     fn shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
-        if self.editor.is_some() || self.take.is_some() || self.confirm.is_some() {
+        if self.editor.is_some() || self.take.is_some() || self.confirm.is_some() || egui::Popup::is_any_open(ctx) {
             return;
         }
         let hit = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
@@ -921,6 +951,27 @@ impl App {
     }
 
     fn banner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.tray_old && self.shot.is_none() {
+            let mut go = false;
+            let (bg, border, fg) = Tone::Yellow.colors();
+            Frame::new().fill(bg).stroke(Stroke::new(1.0, border)).corner_radius(8).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(ico(I_WARN, 14.0, WARNING));
+                    ui.label(txt(t("LogonLoom 已更新，但托盘还是旧版。重启托盘后才能修改和启动；已启动的程序不受影响。", "LogonLoom was updated but the tray is still the old version. Restart it to make changes; running programs are not touched."), 13.0, fg));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        go = ui.button(t("重启托盘", "Restart tray")).clicked();
+                    });
+                });
+            });
+            ui.add_space(14.0);
+            if go && self.jobs.is_empty() {
+                self.work(ctx, t("正在重启托盘…", "Restarting the tray…").into(), false, crate::tray::restart_tray, |a, ctx, r| match r {
+                    Ok(()) => a.after_change(ctx, t("托盘已是新版", "The tray now runs this version").into(), Tone::Green, None),
+                    Err(e) => a.after_change(ctx, e, Tone::Red, None),
+                });
+            }
+        }
         // Screenshots are often taken from a development build, where "points elsewhere" is expected.
         if !self.task_known || self.shot.is_some() || (self.task_installed && self.task_problem.is_none()) {
             return;
@@ -1321,12 +1372,13 @@ impl App {
                     });
                 }
                 "mine" => {
-                    if self.cfg.is_mine(&e.id) {
-                        self.cfg.mine_ids.retain(|x| x != &e.id);
-                    } else {
-                        self.cfg.mine_ids.push(e.id.clone());
-                    }
-                    let _ = self.cfg.save();
+                    let was = self.cfg.is_mine(&e.id);
+                    self.set_cfg(ctx, |c| {
+                        c.mine_ids.retain(|x| x != &e.id);
+                        if !was {
+                            c.mine_ids.push(e.id.clone());
+                        }
+                    });
                     self.start_scan(ctx, false);
                 }
                 "details" => self.selected = Some(e.id.clone()),
@@ -1785,8 +1837,7 @@ impl App {
                 });
                 head(ui, t("其他", "Other"));
                 row(ui, t("已在运行时", "If running"), &mut |ui| {
-                    ui.checkbox(&mut ed.item.skip_if_running, t("跳过", "skip"));
-                    ui.label(txt(t("按进程判断", "match"), 13.0, TEXT2));
+                    ui.label(txt(t("总是跳过，按这个进程判断", "always skipped; match"), 13.0, TEXT2));
                     ui.add(egui::TextEdit::singleline(&mut ed.item.running_match).desired_width(f32::INFINITY).hint_text(t("默认：程序路径", "default: program path")));
                 });
                 if ed.item.origin.is_some() {
@@ -1829,26 +1880,22 @@ impl App {
                 let r = ManagedConfig::update(|m| {
                     let deps: Vec<String> = deps_text.split([',', '，', '、']).map(str::trim).filter(|s| !s.is_empty()).map(|d| m.resolve(d).map(|x| x.id.clone()).unwrap_or(d.to_string())).collect();
                     let mut item = edited.clone();
-                    item.depends_on = deps;
+                    // Same items as before (stored by id or by name): not an edit.
+                    let same = deps.len() == orig.depends_on.len() && deps.iter().zip(&orig.depends_on).all(|(a, b)| a == b || m.resolve(b).is_some_and(|x| &x.id == a));
+                    if !same && deps.iter().any(|d| m.resolve(d).is_some_and(|x| x.pending)) {
+                        return Err(t("所依赖的项目正在接管或释放，稍后再改", "a dependency is being taken over or released; try again later").into());
+                    }
+                    item.depends_on = if same { orig.depends_on.clone() } else { deps };
                     match m.items.iter_mut().find(|i| i.id == item.id) {
                         Some(x) => {
                             if x.pending {
                                 return Err(t("接管/释放还没完成，稍后再改", "take-over/release in progress").into());
                             }
-                            // Fields the editor does not show are kept from disk.
-                            item.origin = x.origin.clone();
-                            item.pending = x.pending;
-                            if item.auto_reclaim == orig.auto_reclaim {
-                                item.auto_reclaim = x.auto_reclaim;
+                            // Only what was edited here; everything else stays as it is on disk by now.
+                            macro_rules! merge {
+                                ($($f:ident),*) => { $(if item.$f != orig.$f { x.$f = item.$f.clone(); })* };
                             }
-                            if item.enabled == orig.enabled {
-                                item.enabled = x.enabled;
-                            }
-                            if item.group == orig.group {
-                                item.group = x.group;
-                                item.order = x.order;
-                            }
-                            *x = item;
+                            merge!(name, target, delay_seconds, timeout_seconds, depends_on, wait_for, ready_when, running_match, auto_reclaim, notes, group);
                         }
                         None if is_new => {
                             item.order = m.items.iter().filter(|i| i.group == item.group).count() as i32;
@@ -1970,9 +2017,11 @@ impl App {
         }
         let label = |r: &RunSummary| format!("{} · {}", r.base_at.map(|b| b.format("%m-%d %H:%M:%S").to_string()).unwrap_or_default(), if r.base_kind == "logon" { t("登录", "logon") } else { t("手动", "manual") });
         let mut idx = self.run_idx;
-        // Only for the latest run, and only items that are still managed.
+        // Only for the latest run, and only items that are still managed. One that was started and then was
+        // not ready in time is left out: it may well be running.
         let retry: Vec<String> = if self.run_idx == 0 {
-            self.runs[0].last.iter().filter(|(id, s)| s.is_bad() && self.managed.items.iter().any(|i| &i.id == *id && i.enabled && !i.pending)).map(|(id, _)| id.clone()).collect()
+            let started = |id: &String| self.runs[0].events.iter().any(|e| &e.item_id == id && matches!(e.state, ItemState::Started | ItemState::AlreadyRunning));
+            self.runs[0].last.iter().filter(|(id, s)| s.is_bad() && !started(id) && self.managed.items.iter().any(|i| &i.id == *id && i.enabled && !i.pending)).map(|(id, _)| id.clone()).collect()
         } else {
             vec![]
         };
@@ -2394,12 +2443,16 @@ impl App {
                 setting_row(ui, &format!("LogonLoom {}", crate::VERSION), t("参考并致谢：StartQueue、TidyWindow、Windows Startup App Manager、WinStart 等开源项目，详见 ACKNOWLEDGMENTS.md。MIT 许可。", "Thanks to StartQueue, TidyWindow, Windows Startup App Manager, WinStart and others (ACKNOWLEDGMENTS.md). MIT licence."), |_| {});
             });
         });
-        if notify_changed {
-            let _ = self.cfg.save();
-        }
-        if lang_changed {
-            let _ = self.cfg.save();
-            core::set_english(self.cfg.english);
+        if notify_changed || lang_changed {
+            let (n, en) = (self.cfg.notify_new_entries, self.cfg.english);
+            self.set_cfg(ctx, |c| {
+                if notify_changed {
+                    c.notify_new_entries = n;
+                }
+                if lang_changed {
+                    c.english = en;
+                }
+            });
         }
         if let Some(on) = task_toggle {
             self.change(ctx, t("正在修改登录任务…", "Changing the logon task…"), move || {

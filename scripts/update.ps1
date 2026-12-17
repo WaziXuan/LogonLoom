@@ -1,15 +1,20 @@
-# Replace the installed exe without stopping anything: a running exe can be renamed, not overwritten.
-# The running tray keeps the old version until it is exited and reopened, or until the next logon.
+# Replace the installed exe in one atomic step without stopping anything.
+# The running tray keeps the old version; the new window then offers "Restart tray"
+# (otherwise the next logon uses the new version).
 $ErrorActionPreference = 'Stop'
 $src = Join-Path $PSScriptRoot '..\target\release\logonloom.exe'
 $dir = Join-Path $env:LOCALAPPDATA 'Programs\LogonLoom'
 $exe = Join-Path $dir 'logonloom.exe'
-# Copies left by earlier updates (one still running cannot be deleted; that is fine).
-Get-ChildItem $dir -Filter 'logonloom.old-*.exe' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 $new = Join-Path $dir 'logonloom.new.exe'
 Copy-Item $src $new -Force
-$old = Join-Path $dir ('logonloom.old-{0:yyyyMMddHHmmss}.exe' -f (Get-Date))
-Rename-Item $exe $old
-try { Rename-Item $new $exe } catch { Rename-Item $old $exe; throw }
-if ((Get-FileHash $src).Hash -ne (Get-FileHash $exe).Hash) { throw 'installed file differs from the build' }
+if ((Get-FileHash $src).Hash -ne (Get-FileHash $new).Hash) { throw 'the copy differs from the build' }
+if (Test-Path $exe) {
+    $old = Join-Path $dir ('logonloom.old-{0:yyyyMMddHHmmss}.exe' -f (Get-Date))
+    # ReplaceFile also works on a running exe: that process simply goes on from $old.
+    [IO.File]::Replace($new, $exe, $old)
+} else {
+    [IO.File]::Move($new, $exe)
+}
 Write-Host "updated -> $exe"
+# Only now that the right file is in place: drop older leftovers (one still running cannot be deleted; fine).
+Get-ChildItem $dir -Filter 'logonloom.old-*.exe' | Where-Object { $_.FullName -ne $old } | Remove-Item -Force -ErrorAction SilentlyContinue
