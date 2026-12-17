@@ -284,6 +284,43 @@ fn chip(ui: &mut egui::Ui, text: &str, tone: Tone) -> egui::Response {
     resp
 }
 
+/// A chip that reacts to hover and clicks (hand cursor, brighter border).
+fn clickable_chip(ui: &mut egui::Ui, text: &str, tone: Tone) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(chip_width(ui, text), 20.0), Sense::click());
+    paint_chip(ui.painter(), rect.left_center(), text, tone);
+    if resp.hovered() {
+        ui.painter().rect_stroke(rect, 10, Stroke::new(1.0, tone.solid()), StrokeKind::Inside);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Blue "managed by LogonLoom" badge shown instead of an on/off switch.
+fn managed_badge(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 20.0), Sense::click());
+    let p = ui.painter();
+    p.rect_filled(rect, 10, if resp.hovered() { pal::c(0x22385A) } else { pal::c(0x182942) });
+    p.rect_stroke(rect, 10, Stroke::new(1.0, pal::c(0x2E4A75)), StrokeKind::Inside);
+    p.text(rect.center(), Align2::CENTER_CENTER, I_FLOW, FontId::new(11.0, icons()), ACCENT);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Filter pill with an optional coloured dot before the label.
+fn dot_pill(ui: &mut egui::Ui, text: &str, selected: bool, dot: Option<Color32>) -> egui::Response {
+    match dot {
+        None => pill(ui, text, selected),
+        Some(c) => {
+            let r = pill(ui, &format!("   {text}"), selected);
+            ui.painter().circle_filled(egui::pos2(r.rect.left() + 14.0, r.rect.center().y), 3.0, c);
+            r
+        }
+    }
+}
+
+/// Independent on/off filter (check mark when on).
+fn check_pill(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
+    pill(ui, &if on { format!("✓ {text}") } else { text.to_string() }, on)
+}
+
 /// A filter pill (toggle-able chip).
 fn pill(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
     let g = ui.painter().layout_no_wrap(text.to_owned(), FontId::new(12.0, if selected { semibold() } else { FontFamily::Proportional }), if selected { TEXT } else { TEXT2 });
@@ -461,7 +498,7 @@ fn open_location(e: &StartupEntry) {
 enum Tab { Inventory, Managed, Timeline, History, Settings }
 
 #[derive(PartialEq, Clone, Copy)]
-enum InvFilter { All, Problems, Managed, LogonOnly }
+enum InvFilter { All, Problems, Managed }
 
 struct Editor {
     item: ManagedItem,
@@ -500,6 +537,10 @@ struct App {
     scan_rx: Option<Receiver<(ScanResult, bool, Option<String>)>>,
     filter: String,
     inv_filter: InvFilter,
+    /// Independent of the filter pills, so "problems + no services" works.
+    hide_services: bool,
+    /// Orchestration card to scroll to and flash after a jump from the inventory.
+    focus_item: Option<String>,
     collapsed: HashSet<Tier>,
     selected: Option<String>,
     editor: Option<Editor>,
@@ -530,6 +571,8 @@ impl App {
             scan_rx: None,
             filter: String::new(),
             inv_filter: InvFilter::All,
+            hide_services: false,
+            focus_item: None,
             collapsed: [Tier::Windows].into_iter().collect(),
             selected: None,
             editor: None,
@@ -833,18 +876,29 @@ impl App {
         let n_all = scan.entries.iter().filter(visible).count();
         let n_prob = scan.entries.iter().filter(visible).filter(|e| is_problem(e)).count();
         let n_man = scan.entries.iter().filter(|e| e.managed).count();
+        let n_svc = scan.entries.iter().filter(visible).filter(|e| e.kind == SourceKind::Service).count();
+        let n_win = scan.entries.iter().filter(|e| e.tier == Tier::Windows).count();
         let mut flt = self.inv_filter;
+        let mut hide_svc = self.hide_services;
+        let mut show_win = !self.collapsed.contains(&Tier::Windows);
         ui.horizontal(|ui| {
-            for (f, label) in [
-                (InvFilter::All, tf!("全部  {}", "All  {}", n_all)),
-                (InvFilter::Problems, tf!("有问题  {}", "Problems  {}", n_prob)),
-                (InvFilter::Managed, tf!("已交给 LogonLoom  {}", "Managed  {}", n_man)),
-                (InvFilter::LogonOnly, t("只看登录自启（隐藏服务）", "Logon only (hide services)").to_string()),
-            ] {
-                if pill(ui, &label, flt == f).clicked() {
-                    flt = f;
-                }
+            if pill(ui, &tf!("全部  {}", "All  {}", n_all), flt == InvFilter::All).clicked() {
+                flt = InvFilter::All;
             }
+            if dot_pill(ui, &tf!("有问题  {}", "Problems  {}", n_prob), flt == InvFilter::Problems, (n_prob > 0).then_some(WARNING)).clicked() {
+                flt = InvFilter::Problems;
+            }
+            if dot_pill(ui, &tf!("已交给 LogonLoom  {}", "Managed  {}", n_man), flt == InvFilter::Managed, (n_man > 0).then_some(ACCENT)).clicked() {
+                flt = InvFilter::Managed;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if check_pill(ui, &tf!("显示 Windows 自带  {}", "Show Windows  {}", n_win), show_win).on_hover_text(t("Windows 自带的项目只读，默认折叠在最下面", "Windows' own entries are read-only and folded at the bottom")).clicked() {
+                    show_win = !show_win;
+                }
+                if check_pill(ui, &tf!("隐藏服务  {}", "Hide services  {}", n_svc), hide_svc).on_hover_text(t("只看登录时启动的程序，不看后台服务", "only programs started at logon, not background services")).clicked() {
+                    hide_svc = !hide_svc;
+                }
+            });
         });
         ui.add_space(10.0);
 
@@ -855,14 +909,18 @@ impl App {
                 InvFilter::All => true,
                 InvFilter::Problems => is_problem(e),
                 InvFilter::Managed => e.managed,
-                InvFilter::LogonOnly => e.kind != SourceKind::Service,
             };
-            text_ok && kind_ok
+            text_ok && kind_ok && !(hide_svc && e.kind == SourceKind::Service)
         };
 
         let mut action: Option<(String, &'static str)> = None;
         let mut selected = self.selected.clone();
         let mut collapsed = self.collapsed.clone();
+        if show_win {
+            collapsed.remove(&Tier::Windows);
+        } else {
+            collapsed.insert(Tier::Windows);
+        }
         let managed = &self.managed;
         let cfg = &self.cfg;
 
@@ -884,16 +942,21 @@ impl App {
                             if icon_button(ui, I_CLOSE, t("关闭", "Close")).clicked() {
                                 selected = None;
                             }
-                            if ui.button(t("复制命令", "Copy command")).clicked() {
-                                ui.ctx().copy_text(e.raw_command.clone());
+                            if button(ui, t("复制命令", "Copy command")).clicked() {
+                                action = Some((e.id.clone(), "copy"));
                             }
-                            if ui.button(t("打开所在位置", "Open location")).clicked() {
+                            if button(ui, t("打开所在位置", "Open location")).clicked() {
                                 open_location(e);
                             }
-                            if ui.button(if cfg.is_mine(&e.id) { t("取消「我的」", "Unmark mine") } else { t("标记为「我的」", "Mark as mine") }).clicked() {
+                            // Auto-classified "mine" entries (managed ones, LogonLoom itself) have nothing to toggle.
+                            if (cfg.is_mine(&e.id) || e.tier != Tier::Mine) && button(ui, if cfg.is_mine(&e.id) { t("取消「我的」", "Unmark mine") } else { t("标记为「我的」", "Mark as mine") }).clicked() {
                                 action = Some((e.id.clone(), "mine"));
                             }
-                            if e.can_take_over && !e.managed && primary_button(ui, t("交给 LogonLoom 启动…", "Take over…")).clicked() {
+                            if e.managed {
+                                if primary_button(ui, t("在启动编排中查看  ›", "Open in Orchestration  ›")).clicked() {
+                                    action = Some((e.id.clone(), "goto"));
+                                }
+                            } else if e.can_take_over && primary_button(ui, t("交给 LogonLoom 启动…", "Take over…")).clicked() {
                                 action = Some((e.id.clone(), "take"));
                             }
                         });
@@ -949,11 +1012,14 @@ impl App {
                     let is_col = collapsed.contains(&tier);
                     let (hr, hresp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
                     let p = ui.painter();
-                    if hresp.hovered() {
-                        p.rect_filled(hr, 0, HOVER);
-                    }
+                    p.rect_filled(hr, 0, if hresp.hovered() { HOVER } else { pal::c(0x151920) });
                     p.text(hr.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, if is_col { I_CHEV_R } else { I_CHEV_D }, FontId::new(10.0, icons()), TEXT3);
-                    let tr = p.text(hr.left_center() + vec2(32.0, 0.0), Align2::LEFT_CENTER, title, FontId::new(13.0, semibold()), if tier == Tier::Windows { TEXT2 } else { TEXT });
+                    let mut tx = hr.left() + 32.0;
+                    if tier == Tier::Mine {
+                        p.circle_filled(egui::pos2(tx + 3.0, hr.center().y), 3.0, ACCENT);
+                        tx += 12.0;
+                    }
+                    let tr = p.text(egui::pos2(tx, hr.center().y), Align2::LEFT_CENTER, title, FontId::new(13.0, semibold()), if tier == Tier::Windows { TEXT2 } else { TEXT });
                     p.text(tr.right_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, list.len().to_string(), FontId::new(12.0, FontFamily::Proportional), TEXT3);
                     p.hline(hr.x_range(), hr.bottom() - 0.5, Stroke::new(1.0, BORDER));
                     if hresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -975,6 +1041,7 @@ impl App {
                         let p = ui.painter();
                         if sel {
                             p.rect_filled(rect, 0, SELECTED);
+                            p.rect_filled(Rect::from_min_size(rect.min, vec2(2.0, rect.height())), 0, ACCENT);
                         } else if ui.rect_contains_pointer(rect) {
                             p.rect_filled(rect, 0, HOVER);
                         }
@@ -982,15 +1049,16 @@ impl App {
                         let c = split(rect, &widths);
                         let dim = tier == Tier::Windows;
                         cell(ui, c[0], |ui| {
+                            if e.managed {
+                                // Not "off": LogonLoom starts it. A badge, not a grey switch.
+                                if managed_badge(ui).on_hover_text(t("由 LogonLoom 编排启动 · 点击前往「启动编排」", "started by LogonLoom · click to open Orchestration")).clicked() {
+                                    action = Some((e.id.clone(), "goto"));
+                                }
+                                return;
+                            }
                             let on = e.state != NativeState::Disabled;
-                            let r = switch(ui, on, e.can_toggle && !e.managed);
-                            let r = if e.managed {
-                                r.on_hover_text(t("由 LogonLoom 启动，在「启动编排」里管理", "started by LogonLoom; manage it in Orchestration"))
-                            } else if !e.can_toggle && !e.toggle_block.is_empty() {
-                                r.on_hover_text(&e.toggle_block)
-                            } else {
-                                r
-                            };
+                            let r = switch(ui, on, e.can_toggle);
+                            let r = if !e.can_toggle && !e.toggle_block.is_empty() { r.on_hover_text(&e.toggle_block) } else { r };
                             if r.clicked() {
                                 action = Some((e.id.clone(), if on { "disable" } else { "enable" }));
                             }
@@ -1010,7 +1078,9 @@ impl App {
                                 ui.add(egui::Label::new(name).truncate()).on_hover_text(&e.raw_command);
                             });
                             if let Some(tag) = tag {
-                                chip(ui, &tag, Tone::Blue);
+                                if clickable_chip(ui, &tag, Tone::Blue).on_hover_text(t("前往「启动编排」", "open in Orchestration")).clicked() {
+                                    action = Some((e.id.clone(), "goto"));
+                                }
                             }
                         });
                         cell(ui, c[2], |ui| {
@@ -1039,15 +1109,28 @@ impl App {
                 }
                 if shown == 0 {
                     ui.add_space(30.0);
-                    ui.vertical_centered(|ui| ui.label(txt(t("没有符合筛选的项目", "Nothing matches the filter"), 13.0, TEXT3)));
+                    ui.vertical_centered(|ui| {
+                        ui.label(txt(t("没有符合筛选的项目", "Nothing matches the filter"), 13.0, TEXT3));
+                        ui.add_space(8.0);
+                        if button(ui, t("清除筛选", "Clear filters")).clicked() {
+                            action = Some((String::new(), "clear"));
+                        }
+                    });
                     ui.add_space(30.0);
                 }
             });
         });
         self.inv_filter = flt;
+        self.hide_services = hide_svc;
         self.selected = selected;
         self.collapsed = collapsed;
 
+        if let Some((_, "clear")) = action {
+            self.filter.clear();
+            self.inv_filter = InvFilter::All;
+            self.hide_services = false;
+            return;
+        }
         if let Some((id, what)) = action {
             let Some(e) = self.scan.as_ref().and_then(|s| s.entries.iter().find(|x| x.id == id)).cloned() else { return };
             match what {
@@ -1068,6 +1151,14 @@ impl App {
                     self.start_scan(ctx, false);
                 }
                 "details" => self.selected = Some(e.id.clone()),
+                "copy" => {
+                    ctx.copy_text(e.raw_command.clone());
+                    self.toast(ctx, t("已复制命令", "Command copied"), Tone::Green, None);
+                }
+                "goto" => {
+                    self.focus_item = self.managed.items.iter().find(|i| i.origin.as_ref().is_some_and(|o| o.entry_id == e.id)).map(|i| i.id.clone());
+                    self.tab = Tab::Managed;
+                }
                 "take" => self.take = Some(TakeDialog { entry: e, group: Group::Medium, delay: 0 }),
                 _ => {}
             }
@@ -1575,6 +1666,8 @@ struct Lane {
     segs: Vec<(f64, f64, ItemState)>,
     end: f64,
     last: ItemState,
+    /// It was already running, so LogonLoom did not start it (it may still have waited for readiness).
+    was_running: bool,
 }
 
 fn lanes(r: &RunSummary) -> Vec<Lane> {
@@ -1585,7 +1678,7 @@ fn lanes(r: &RunSummary) -> Vec<Lane> {
         let idx = match out.iter().position(|l| l.id == e.item_id) {
             Some(i) => i,
             None => {
-                out.push(Lane { id: e.item_id.clone(), name: e.item_name.clone(), segs: vec![], end: e.offset, last: e.state });
+                out.push(Lane { id: e.item_id.clone(), name: e.item_name.clone(), segs: vec![], end: e.offset, last: e.state, was_running: false });
                 out.len() - 1
             }
         };
@@ -1596,6 +1689,7 @@ fn lanes(r: &RunSummary) -> Vec<Lane> {
         l.segs.push((e.offset, e.offset, e.state));
         l.end = e.offset;
         l.last = e.state;
+        l.was_running |= e.state == ItemState::AlreadyRunning;
     }
     out
 }
@@ -1653,8 +1747,8 @@ impl App {
         }
         let r = &self.runs[self.run_idx];
         let ls = lanes(r);
-        let ok = ls.iter().filter(|l| matches!(l.last, ItemState::Ready | ItemState::Started)).count();
-        let skip = ls.iter().filter(|l| matches!(l.last, ItemState::AlreadyRunning | ItemState::Disabled | ItemState::Cancelled)).count();
+        let ok = ls.iter().filter(|l| !l.was_running && matches!(l.last, ItemState::Ready | ItemState::Started)).count();
+        let skip = ls.iter().filter(|l| !l.last.is_bad() && (l.was_running || matches!(l.last, ItemState::Disabled | ItemState::Cancelled))).count();
         let bad = ls.iter().filter(|l| l.last.is_bad()).count();
         let pending = ls.len() - ok - skip - bad;
         let total = match (r.base_at, r.finished_at) {
@@ -1666,7 +1760,7 @@ impl App {
             let (v, col) = if bad > 0 { (tf!("{} 项出问题", "{} failed", bad), DANGER) } else if pending > 0 { (t("还在进行", "in progress").to_string(), WARNING) } else { (t("全部正常", "all good").to_string(), SUCCESS) };
             kpi(&mut c[0], t("结果", "Result"), &v, col, "");
             kpi(&mut c[1], t("总耗时", "Total"), &fmt_secs(total), TEXT, t("到最后一项就绪或放弃", "until the last item settled"));
-            kpi(&mut c[2], t("程序", "Programs"), &tf!("{} 成功 · {} 跳过", "{} ok · {} skipped", ok, skip), TEXT, &if bad > 0 { tf!("{} 失败", "{} failed", bad) } else { String::new() });
+            kpi(&mut c[2], t("程序", "Programs"), &tf!("{} 启动 · {} 已在运行", "{} started · {} already running", ok, skip), TEXT, &if bad > 0 { tf!("{} 失败", "{} failed", bad) } else { String::new() });
             let (tv, ts) = match (r.base_kind.as_str(), r.base_at, r.manager_started_at) {
                 ("logon", Some(b), Some(m)) => (fmt_secs((m - b).num_milliseconds() as f64 / 1000.0), tf!("{} 登录", "logon at {}", b.format("%H:%M:%S"))),
                 (_, Some(b), _) => (t("手动", "manual").to_string(), b.format("%m-%d %H:%M:%S").to_string()),
