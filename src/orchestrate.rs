@@ -77,7 +77,7 @@ impl std::fmt::Display for Condition {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self.kind {
             ConditionType::Process => write!(f, "process {}", self.process),
-            ConditionType::Tcp => write!(f, "tcp {}:{}{}", self.host, self.port, if self.consecutive > 1 { format!(" x{}", self.consecutive) } else { String::new() }),
+            ConditionType::Tcp => write!(f, "tcp {}:{}{}", self.host, self.port, if self.consecutive != 2 { format!(" x{}", self.consecutive) } else { String::new() }),
             ConditionType::Url => {
                 write!(f, "url {}", self.url)?;
                 if !self.proxy.is_empty() {
@@ -201,6 +201,9 @@ pub struct ManagedItem {
     pub origin: Option<Origin>,
     #[serde(default)]
     pub notes: String,
+    /// A take-over or release is half done; never launched. `takeover::recover` finishes or rolls it back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
 }
 fn yes() -> bool { true }
 fn default_timeout() -> u32 { 120 }
@@ -210,7 +213,7 @@ impl ManagedItem {
         ManagedItem {
             id: core::new_id()[..12].to_string(), name: name.into(), enabled: true, group: Group::Medium, order: 0, delay_seconds: 0, target,
             skip_if_running: true, running_match: String::new(), depends_on: vec![], wait_for: vec![], ready_when: vec![], timeout_seconds: 120,
-            auto_reclaim: false, origin: None, notes: String::new(),
+            auto_reclaim: false, origin: None, notes: String::new(), pending: false,
         }
     }
 }
@@ -239,8 +242,22 @@ impl ManagedConfig {
     pub fn load() -> Self {
         core::load_json(&paths::managed())
     }
+    /// Errors when the file exists but cannot be read (instead of pretending it is empty).
+    pub fn try_load() -> Result<Self, String> {
+        core::try_load_json(&paths::managed())
+    }
+    /// Low-level save; callers outside `update` must hold the config lock.
     pub fn save(&self) -> Result<(), String> {
         core::save_json(&paths::managed(), self).map_err(|e| e.to_string())
+    }
+    /// The only safe way to change the config: lock across processes, re-read the latest file,
+    /// apply `f`, save. Returns the saved config and `f`'s result.
+    pub fn update<R>(f: impl FnOnce(&mut ManagedConfig) -> Result<R, String>) -> Result<(ManagedConfig, R), String> {
+        let _lock = core::NamedLock::acquire("Config", Duration::from_secs(10))?;
+        let mut cfg = Self::try_load()?;
+        let r = f(&mut cfg)?;
+        cfg.save()?;
+        Ok((cfg, r))
     }
     pub fn resolve(&self, key: &str) -> Option<&ManagedItem> {
         self.items.iter().find(|i| i.id == key).or_else(|| self.items.iter().find(|i| i.name.eq_ignore_ascii_case(key)))
@@ -326,11 +343,14 @@ pub struct Launched {
 
 pub trait Launcher: Send + Sync {
     fn launch(&self, item: &ManagedItem) -> Result<Launched, String>;
-    fn find_running(&self, item: &ManagedItem) -> Option<(u32, String)>;
+    /// Ok(Some) running · Ok(None) not running (or no way to match, e.g. a script without a match rule) ·
+    /// Err could not tell — the coordinator then refuses to launch rather than risk a second copy.
+    fn find_running(&self, item: &ManagedItem) -> Result<Option<(u32, String)>, String>;
 }
 
 pub trait Checker: Send + Sync {
-    fn check(&self, c: &Condition) -> (bool, String);
+    /// `budget`: time left before the item's deadline; a check must not take longer.
+    fn check(&self, c: &Condition, budget: Duration) -> (bool, String);
 }
 
 pub struct SilentLauncher;
@@ -345,25 +365,31 @@ pub fn resolve_exe(t: &Target) -> Option<String> {
 }
 
 impl Launcher for SilentLauncher {
-    fn find_running(&self, item: &ManagedItem) -> Option<(u32, String)> {
+    fn find_running(&self, item: &ManagedItem) -> Result<Option<(u32, String)>, String> {
         let m = if item.running_match.trim().is_empty() {
-            let exe = resolve_exe(&item.target)?;
+            let exe = match resolve_exe(&item.target) {
+                Some(x) => x,
+                None if item.target.kind == TargetKind::Shortcut => {
+                    return Err(t("读不出快捷方式指向的程序，无法确认是否已在运行", "cannot read the shortcut's target, so cannot tell whether it runs").into());
+                }
+                None => return Ok(None),
+            };
             // A running powershell.exe says nothing about our script.
             if procs::is_generic_host(&exe) {
-                return None;
+                return Ok(None);
             }
             exe
         } else {
             item.running_match.clone()
         };
-        procs::find_running(&m).map(|p| (p.pid, p.path.unwrap_or(p.name)))
+        procs::find_running_checked(&m).map(|o| o.map(|p| (p.pid, p.path.unwrap_or(p.name))))
     }
 
     fn launch(&self, item: &ManagedItem) -> Result<Launched, String> {
         let t = &item.target;
         match t.kind {
             TargetKind::Task => {
-                tasks::run(&t.path).map_err(|e| e.to_string())?;
+                tasks::run_safely(&t.path)?;
                 Ok(Launched { pid: None, how: crate::core::t("计划任务", "scheduled task").into() })
             }
             TargetKind::Shortcut => {
@@ -418,11 +444,38 @@ fn start_file(file: &str, args: &str, work_dir: &str, t: &Target) -> Result<Laun
         c.spawn()
     };
     // Leave our job object if we are in one, so ending LogonLoom never takes the programs down.
-    let r = spawn(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB).or_else(|_| spawn(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP));
+    // Without breakaway the child would join our job; only fall back when that job cannot kill it.
+    let r = spawn(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB).or_else(|e| match job_kills_children() {
+        Some(true) => Err(std::io::Error::other(tf!(
+            "LogonLoom 所在的作业对象会在退出时结束子进程，且不允许脱离；为保护程序不启动（{}）",
+            "LogonLoom runs in a kill-on-close job that forbids breakaway; not starting ({})",
+            e
+        ))),
+        _ => spawn(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP),
+    });
     match r {
         Ok(child) => Ok(Launched { pid: Some(child.id()), how: if ext.is_empty() || ext == "exe" { "exe".into() } else { format!(".{ext}") } }),
         Err(e) if e.raw_os_error() == Some(740) => Err(crate::core::t("这个程序要求管理员权限。请改用「计划任务」方式启动（为它建一个最高权限任务）。", "Requires elevation; launch it through an elevated scheduled task.").into()),
         Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Some(true) when this process is in a job that kills its processes on close. None = not in a job / unknown.
+fn job_kills_children() -> Option<bool> {
+    use windows::Win32::System::JobObjects::{IsProcessInJob, JobObjectExtendedLimitInformation, QueryInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let mut in_job = windows::core::BOOL(0);
+        IsProcessInJob(GetCurrentProcess(), None, &mut in_job).ok()?;
+        if !in_job.as_bool() {
+            return Some(false);
+        }
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        match QueryInformationJobObject(None, JobObjectExtendedLimitInformation, &mut info as *mut _ as *mut _, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32, None) {
+            Ok(()) => Some(info.BasicLimitInformation.LimitFlags.0 & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.0 != 0),
+            // In a job we cannot inspect: assume the worst.
+            Err(_) => Some(true),
+        }
     }
 }
 
@@ -439,7 +492,8 @@ fn shell_open(path: &str) -> Result<Launched, String> {
 pub struct NetChecker;
 
 impl Checker for NetChecker {
-    fn check(&self, c: &Condition) -> (bool, String) {
+    fn check(&self, c: &Condition, budget: Duration) -> (bool, String) {
+        let budget = budget.max(Duration::from_millis(200));
         match c.kind {
             ConditionType::Process => match procs::find_running(&c.process) {
                 Some(p) => (true, format!("pid {}", p.pid)),
@@ -451,18 +505,18 @@ impl Checker for NetChecker {
                     Err(e) => return (false, e.to_string()),
                 };
                 for a in addrs {
-                    if TcpStream::connect_timeout(&a, Duration::from_secs(1)).is_ok() {
+                    if TcpStream::connect_timeout(&a, budget.min(Duration::from_secs(1))).is_ok() {
                         return (true, t("可连接", "connected").into());
                     }
                 }
                 (false, t("连不上", "refused").into())
             }
-            ConditionType::Url => http_check(c),
+            ConditionType::Url => http_check(c, budget),
         }
     }
 }
 
-fn http_check(c: &Condition) -> (bool, String) {
+fn http_check(c: &Condition, budget: Duration) -> (bool, String) {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     let proxy = if c.proxy.is_empty() {
         None
@@ -474,8 +528,8 @@ fn http_check(c: &Condition) -> (bool, String) {
     };
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .proxy(proxy)
-        .timeout_global(Some(Duration::from_secs(8)))
-        .timeout_connect(Some(Duration::from_secs(4)))
+        .timeout_global(Some(budget.min(Duration::from_secs(8))))
+        .timeout_connect(Some(budget.min(Duration::from_secs(4))))
         .http_status_as_error(false)
         .max_redirects(0)
         .user_agent("LogonLoom/0.1")
@@ -557,11 +611,14 @@ pub struct Coordinator {
     base_instant: Instant,
     pub summary: Arc<Mutex<RunSummary>>,
     ready: Arc<(Mutex<HashMap<String, bool>>, Condvar)>,
-    slots: Arc<(Mutex<usize>, Condvar)>,
+    /// (free slots, waiting items keyed by (group, order, id)) — slots go to the smallest waiting key.
+    slots: Arc<(Mutex<(usize, std::collections::BTreeSet<(Group, i32, String)>)>, Condvar)>,
     pub cancel: Arc<AtomicBool>,
     pub poll_min: Duration,
     pub poll_max: Duration,
     pub on_event: Option<Arc<dyn Fn(&Event) + Send + Sync>>,
+    /// Re-read managed.json right before launching (an item released meanwhile is not started). Off in self-tests.
+    pub recheck_config: bool,
 }
 
 impl Coordinator {
@@ -571,7 +628,7 @@ impl Coordinator {
         let behind = (now - base).to_std().unwrap_or_default();
         let base_instant = Instant::now().checked_sub(behind).unwrap_or_else(Instant::now);
         let summary = RunSummary {
-            run_id: format!("{}-{:04x}", now.format("%Y%m%d-%H%M%S"), std::process::id() & 0xffff),
+            run_id: format!("{}-{}", now.format("%Y%m%d-%H%M%S"), &core::new_id()[..6]),
             session_id: core::session::current_id(),
             logon_at: core::session::logon_time(),
             base_at: Some(base),
@@ -583,8 +640,8 @@ impl Coordinator {
         let slots = cfg.max_concurrency.max(1);
         Coordinator {
             cfg, launcher, checker, base, base_instant, summary: Arc::new(Mutex::new(summary)),
-            ready: Arc::new((Mutex::new(HashMap::new()), Condvar::new())), slots: Arc::new((Mutex::new(slots), Condvar::new())),
-            cancel: Arc::new(AtomicBool::new(false)), poll_min: Duration::from_millis(500), poll_max: Duration::from_secs(2), on_event: None,
+            ready: Arc::new((Mutex::new(HashMap::new()), Condvar::new())), slots: Arc::new((Mutex::new((slots, Default::default())), Condvar::new())),
+            cancel: Arc::new(AtomicBool::new(false)), poll_min: Duration::from_millis(500), poll_max: Duration::from_secs(2), on_event: None, recheck_config: true,
         }
     }
 
@@ -613,6 +670,71 @@ impl Coordinator {
         cv.notify_all();
     }
 
+    /// Wait for a launch slot; among waiting items the one with the smallest (group, order) goes first.
+    /// Gives up (TimedOut / Cancelled) at the deadline or on cancel.
+    fn take_slot(&self, it: &ManagedItem, deadline: Instant) -> bool {
+        let key = (it.group, it.order, it.id.clone());
+        let (m, cv) = &*self.slots;
+        let mut g = m.lock().unwrap();
+        g.1.insert(key.clone());
+        loop {
+            if g.0 > 0 && g.1.first() == Some(&key) {
+                g.0 -= 1;
+                g.1.remove(&key);
+                cv.notify_all();
+                return true;
+            }
+            let now = Instant::now();
+            let cancelled = self.cancel.load(Ordering::Relaxed);
+            if now >= deadline || cancelled {
+                g.1.remove(&key);
+                cv.notify_all();
+                drop(g);
+                if cancelled {
+                    self.emit(it, ItemState::Cancelled, "", None);
+                } else {
+                    self.emit(it, ItemState::TimedOut, t("一直等不到启动名额", "no launch slot became free"), None);
+                }
+                return false;
+            }
+            g = cv.wait_timeout(g, (deadline - now).min(Duration::from_millis(250))).unwrap().0;
+        }
+    }
+
+    fn give_slot(&self) {
+        let (m, cv) = &*self.slots;
+        m.lock().unwrap().0 += 1;
+        cv.notify_all();
+    }
+
+    /// Cross-process lock per target program (same program = same lock, whatever item or process asks).
+    fn launch_lock(&self, it: &ManagedItem) -> Result<core::NamedLock, String> {
+
+        let key = if !it.running_match.trim().is_empty() {
+            it.running_match.trim().to_lowercase()
+        } else {
+            resolve_exe(&it.target).map(|x| procs::normalize(&x)).unwrap_or_else(|| it.target.path.to_lowercase())
+        };
+        // FNV-1a: stable across builds, so two LogonLoom versions still share the lock.
+        let h = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+
+        core::NamedLock::acquire(&format!("Launch.{h:016x}"), Duration::from_secs(60))
+    }
+
+    /// Why an item must not be launched any more (released, paused or half taken over since the run began).
+    fn no_longer_wanted(&self, it: &ManagedItem) -> Option<String> {
+        if !self.recheck_config {
+            return None;
+        }
+        let cfg = ManagedConfig::try_load().ok()?;
+        match cfg.items.iter().find(|x| x.id == it.id) {
+            None => Some(t("已经不在编排里（被释放或删除）", "no longer managed (released or removed)").into()),
+            Some(x) if !x.enabled => Some(t("已被暂停", "paused meanwhile").into()),
+            Some(x) if x.pending => Some(t("接管或释放还没完成", "take-over or release in progress").into()),
+            _ => None,
+        }
+    }
+
     /// Sleep until `deadline`, waking early on cancel. Returns false when cancelled.
     fn sleep_until(&self, deadline: Instant) -> bool {
         loop {
@@ -634,7 +756,7 @@ impl Coordinator {
         items.sort_by_key(|i| (i.group, i.order));
         let mut handles = vec![];
         for it in items {
-            if !it.enabled {
+            if !it.enabled || it.pending {
                 self.emit(&it, ItemState::Disabled, "", None);
                 self.set_ready(&it.id, false);
                 continue;
@@ -682,7 +804,7 @@ impl Coordinator {
                     if !self.wait_conditions(it, &dep.ready_when, deadline, ItemState::WaitingDependency) {
                         return false;
                     }
-                } else if self.launcher.find_running(dep).is_none() {
+                } else if !matches!(self.launcher.find_running(dep), Ok(Some(_))) {
                     self.emit(it, ItemState::Blocked, tf!("依赖没有运行：{}", "dependency not running: {}", dep.name), None);
                     return false;
                 }
@@ -715,34 +837,72 @@ impl Coordinator {
             return false;
         }
 
-        // 4. Launch.
-        let running = if it.skip_if_running { self.launcher.find_running(it) } else { None };
-        if let Some((pid, path)) = running {
-            self.emit(it, ItemState::AlreadyRunning, path, Some(pid));
-        } else {
-            {
-                let (m, cv) = &*self.slots;
-                let mut free = m.lock().unwrap();
-                while *free == 0 {
-                    free = cv.wait(free).unwrap();
+        // 4. Launch. Cheap early check first (no slot needed when it already runs) ...
+        if it.skip_if_running {
+            match self.launcher.find_running(it) {
+                Ok(Some((pid, path))) => {
+                    self.emit(it, ItemState::AlreadyRunning, path, Some(pid));
+                    return self.readiness(it, timeout);
                 }
-                *free -= 1;
-            }
-            self.emit(it, ItemState::Launching, "", None);
-            let r = self.launcher.launch(it);
-            {
-                let (m, cv) = &*self.slots;
-                *m.lock().unwrap() += 1;
-                cv.notify_one();
-            }
-            match r {
-                Ok(l) => self.emit(it, ItemState::Started, l.how, l.pid),
+                Ok(None) => {}
                 Err(e) => {
-                    self.emit(it, ItemState::Failed, e, None);
+                    self.emit(it, ItemState::Blocked, tf!("无法确认是否已在运行，为免重复启动没有启动：{}", "cannot tell whether it already runs; not started: {}", e), None);
                     return false;
                 }
             }
         }
+        // ... then a slot, handed out in (group, order) order ...
+        if !self.take_slot(it, deadline) {
+            return false;
+        }
+        // ... then the cross-process launch lock, and check again under it: a manual "launch now", a CLI run
+        // and the logon run can never both start the same program.
+        let lock = match self.launch_lock(it) {
+            Ok(l) => l,
+            Err(e) => {
+                self.give_slot();
+                self.emit(it, ItemState::Blocked, e, None);
+                return false;
+            }
+        };
+        if let Some(why) = self.no_longer_wanted(it) {
+            drop(lock);
+            self.give_slot();
+            self.emit(it, ItemState::Cancelled, why, None);
+            return false;
+        }
+        if it.skip_if_running {
+            match self.launcher.find_running(it) {
+                Ok(Some((pid, path))) => {
+                    drop(lock);
+                    self.give_slot();
+                    self.emit(it, ItemState::AlreadyRunning, path, Some(pid));
+                    return self.readiness(it, timeout);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    drop(lock);
+                    self.give_slot();
+                    self.emit(it, ItemState::Blocked, tf!("无法确认是否已在运行，为免重复启动没有启动：{}", "cannot tell whether it already runs; not started: {}", e), None);
+                    return false;
+                }
+            }
+        }
+        self.emit(it, ItemState::Launching, "", None);
+        let r = self.launcher.launch(it);
+        drop(lock);
+        self.give_slot();
+        match r {
+            Ok(l) => self.emit(it, ItemState::Started, l.how, l.pid),
+            Err(e) => {
+                self.emit(it, ItemState::Failed, e, None);
+                return false;
+            }
+        }
+        self.readiness(it, timeout)
+    }
+
+    fn readiness(&self, it: &ManagedItem, timeout: Duration) -> bool {
 
         // 5. Readiness.
         if !it.ready_when.is_empty() {
@@ -755,7 +915,29 @@ impl Coordinator {
         true
     }
 
+    /// Every condition must hold, and they must hold together: after each passed on its own, all are
+    /// checked once more at the same moment (a proxy that went down meanwhile does not count).
     fn wait_conditions(&self, it: &ManagedItem, conds: &[Condition], deadline: Instant, waiting: ItemState) -> bool {
+        loop {
+            if !self.wait_each(it, conds, deadline, waiting) {
+                return false;
+            }
+            if conds.len() <= 1 {
+                return true;
+            }
+            let failed = conds.iter().find(|c| !self.checker.check(c, deadline.saturating_duration_since(Instant::now())).0);
+            match failed {
+                None => return true,
+                Some(c) if Instant::now() >= deadline => {
+                    self.emit(it, ItemState::TimedOut, tf!("{} 后来又不成立了", "{} stopped holding", c), None);
+                    return false;
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    fn wait_each(&self, it: &ManagedItem, conds: &[Condition], deadline: Instant, waiting: ItemState) -> bool {
         for c in conds {
             self.emit(it, waiting, c.to_string(), None);
             let mut streak = 0;
@@ -765,12 +947,14 @@ impl Coordinator {
                     self.emit(it, ItemState::Cancelled, "", None);
                     return false;
                 }
-                let (ok, detail) = self.checker.check(c);
-                streak = if ok { streak + 1 } else { 0 };
+                let (ok, detail) = self.checker.check(c, deadline.saturating_duration_since(Instant::now()));
+                // A probe that only answered after the deadline does not count.
+                let late = Instant::now() > deadline;
+                streak = if ok && !late { streak + 1 } else { 0 };
                 if streak >= c.consecutive.max(1) {
                     break;
                 }
-                if Instant::now() >= deadline {
+                if late || Instant::now() >= deadline {
                     self.emit(it, ItemState::TimedOut, format!("{c} — {detail}"), None);
                     return false;
                 }

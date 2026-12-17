@@ -89,15 +89,39 @@ pub fn log(msg: impl AsRef<str>) {
 
 /// Load JSON, falling back to `<file>.bak`, then to `Default`.
 pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> T {
+    try_load_json(path).unwrap_or_else(|e| {
+        log(&e);
+        T::default()
+    })
+}
+
+/// Like `load_json`, but a file that exists and cannot be read (with no good backup) is an error,
+/// never silently an empty config.
+pub fn try_load_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
+    let mut seen = false;
+    let mut errs = vec![];
     for p in [path.to_path_buf(), bak(path)] {
-        if let Ok(s) = fs::read_to_string(&p) {
-            match serde_json::from_str(&s) {
-                Ok(v) => return v,
-                Err(e) => log(format!("load {} failed: {e}", p.display())),
+        match fs::read_to_string(&p) {
+            Ok(s) => {
+                seen = true;
+                match serde_json::from_str(&s) {
+                    Ok(v) => {
+                        if p != path {
+                            log(format!("{} unreadable, using backup {}", path.display(), p.display()));
+                        }
+                        return Ok(v);
+                    }
+                    Err(e) => errs.push(format!("{}: {e}", p.display())),
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                seen = true;
+                errs.push(format!("{}: {e}", p.display()));
             }
         }
     }
-    T::default()
+    if seen { Err(crate::tf!("配置文件读不了：{}", "config file unreadable: {}", errs.join("; "))) } else { Ok(T::default()) }
 }
 
 fn bak(p: &Path) -> PathBuf {
@@ -106,23 +130,60 @@ fn bak(p: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Atomic save: write temp, flush, keep previous as .bak, rename over.
+/// Atomic save: write a unique temp file, flush, keep the previous good file as .bak, rename over.
 pub fn save_json<T: Serialize>(path: &Path, v: &T) -> std::io::Result<()> {
+    use std::sync::atomic::AtomicU64;
+    static N: AtomicU64 = AtomicU64::new(0);
     if let Some(d) = path.parent() {
         fs::create_dir_all(d)?;
     }
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(".{}-{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     let tmp = PathBuf::from(tmp);
     {
         let mut f = File::create(&tmp)?;
         f.write_all(serde_json::to_string_pretty(v)?.as_bytes())?;
         f.sync_all()?;
     }
-    if path.exists() {
+    // Only a file that still parses may become the backup; never copy a damaged file over a good backup.
+    if fs::read_to_string(path).ok().map(|s| serde_json::from_str::<serde_json::Value>(&s).is_ok()).unwrap_or(false) {
         let _ = fs::copy(path, bak(path));
     }
-    fs::rename(&tmp, path)
+    let r = fs::rename(&tmp, path);
+    if r.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// Cross-process named mutex (per logon session), released on drop. Must be dropped on the thread that took it.
+pub struct NamedLock(windows::Win32::Foundation::HANDLE);
+
+impl NamedLock {
+    pub fn acquire(name: &str, timeout: std::time::Duration) -> Result<NamedLock, String> {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        let w = wide(&format!("Local\\LogonLoom.{name}"));
+        unsafe {
+            let h = CreateMutexW(None, false, windows::core::PCWSTR(w.as_ptr())).map_err(|e| format!("lock {name}: {e}"))?;
+            let r = WaitForSingleObject(h, timeout.as_millis().min(u32::MAX as u128 - 1) as u32);
+            if r == WAIT_OBJECT_0 || r == WAIT_ABANDONED {
+                Ok(NamedLock(h))
+            } else {
+                let _ = CloseHandle(h);
+                Err(crate::tf!("等不到锁 {}（别的 LogonLoom 进程正在用）", "timed out waiting for lock {} (another LogonLoom process holds it)", name))
+            }
+        }
+    }
+}
+
+impl Drop for NamedLock {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::System::Threading::ReleaseMutex(self.0);
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
 }
 
 static APPEND_LOCK: Mutex<()> = Mutex::new(());
@@ -369,17 +430,26 @@ pub mod procs {
 
     /// Processes in the current session.
     pub fn in_session() -> Vec<Proc> {
+        let mut v = in_session_checked().unwrap_or_default();
+        for p in v.iter_mut() {
+            p.path = image_path(p.pid);
+        }
+        v
+    }
+
+    /// Processes in the current session, paths not filled in (cheap).
+    pub fn in_session_checked() -> Result<Vec<Proc>, String> {
         let sid = session::current_id();
         let mut out = vec![];
         unsafe {
-            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).map_err(|e| format!("process snapshot: {e}"))?;
             let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-            if Process32FirstW(snap, &mut e).is_ok() {
+            let first = Process32FirstW(snap, &mut e).is_ok();
+            if first {
                 loop {
                     let mut ps = 0u32;
                     if ProcessIdToSessionId(e.th32ProcessID, &mut ps).is_ok() && ps == sid {
-                        let name = from_wide(&e.szExeFile);
-                        out.push(Proc { pid: e.th32ProcessID, name, path: image_path(e.th32ProcessID) });
+                        out.push(Proc { pid: e.th32ProcessID, name: from_wide(&e.szExeFile), path: None });
                     }
                     if Process32NextW(snap, &mut e).is_err() {
                         break;
@@ -387,8 +457,11 @@ pub mod procs {
                 }
             }
             let _ = CloseHandle(snap);
+            if !first {
+                return Err("process snapshot empty".into());
+            }
         }
-        out
+        Ok(out)
     }
 
     /// Generic hosts whose name alone never proves a target is running.
@@ -404,17 +477,53 @@ pub mod procs {
 
     /// Match by full path (preferred) or by exe file name.
     pub fn find_running(m: &str) -> Option<Proc> {
+        find_running_checked(m).ok().flatten()
+    }
+
+    /// Like `find_running`, but "could not tell" is an error, never "not running":
+    /// a failed snapshot, or a process with the right file name whose path cannot be read.
+    pub fn find_running_checked(m: &str) -> Result<Option<Proc>, String> {
         let m = expand_env(m.trim().trim_matches('"'));
         if m.is_empty() {
-            return None;
+            return Ok(None);
         }
         let is_path = m.contains('\\');
         let want_name = Path::new(&m).file_name().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
         let want_name = if want_name.ends_with(".exe") { want_name } else { format!("{want_name}.exe") };
-        let ml = m.to_lowercase();
-        in_session().into_iter().find(|p| {
-            if is_path { p.path.as_deref().map(|x| x.to_lowercase() == ml).unwrap_or(false) } else { p.name.to_lowercase() == want_name }
-        })
+        let want_path = normalize(&m);
+        let mut unknown = None;
+        for mut p in in_session_checked()? {
+            if p.name.to_lowercase() != want_name {
+                continue;
+            }
+            let path = image_path(p.pid);
+            if !is_path {
+                p.path = path;
+                return Ok(Some(p));
+            }
+            match path {
+                Some(x) if normalize(&x) == want_path => {
+                    p.path = Some(x);
+                    return Ok(Some(p));
+                }
+                Some(_) => {}
+                None => unknown = Some(p.pid),
+            }
+        }
+        match unknown {
+            Some(pid) => Err(crate::tf!("有个同名进程（pid {}）读不到路径，无法确认是不是它", "a process with that name (pid {}) has an unreadable path", pid)),
+            None => Ok(None),
+        }
+    }
+
+    /// Lower-case long-path form, so 8.3 short names and slashes compare equal.
+    pub fn normalize(p: &str) -> String {
+        use windows::Win32::Storage::FileSystem::GetLongPathNameW;
+        let w = wide(p);
+        let mut buf = vec![0u16; 1024];
+        let n = unsafe { GetLongPathNameW(windows::core::PCWSTR(w.as_ptr()), Some(&mut buf)) } as usize;
+        let s = if n > 0 && n < buf.len() { String::from_utf16_lossy(&buf[..n]) } else { p.to_string() };
+        s.replace('/', "\\").to_lowercase()
     }
 }
 

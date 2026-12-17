@@ -110,7 +110,9 @@ fn pure(t: &mut T) {
     t.check("undo: unchanged since → restore", judge(&a, &b, &b) == Verdict::Restore, "");
     t.check("undo: already original", judge(&a, &b, &a) == Verdict::AlreadyRestored, "");
     t.check("undo: someone re-enabled with 02 → conflict", judge(&a, &b, &sw("AgAAAAAAAAAAAAAA")) == Verdict::Conflict, "");
-    t.check("undo: Explorer re-stamped 03 → still ours", judge(&a, &b, &sw("AwAAAAECAwQFBgcI")) == Verdict::Restore, "");
+    t.check("undo is strict: a re-stamped 03 counts as changed", judge(&a, &b, &sw("AwAAAAECAwQFBgcI")) == Verdict::Conflict, "");
+    t.check("release: Explorer re-stamped 03 → still ours", changes::judge_release(&a, &b, &sw("AwAAAAECAwQFBgcI")) == Verdict::Restore, "");
+    t.check("release: re-enabled 02 → conflict", changes::judge_release(&a, &b, &sw("AgAAAAAAAAAAAAAA")) == Verdict::Conflict, "");
 }
 
 // ---------------------------------------------------------------- coordinator with fakes
@@ -133,8 +135,8 @@ impl Launcher for FakeLauncher {
         self.log.lock().unwrap().push((item.name.clone(), Instant::now()));
         if self.fail.contains(&item.name) { Err("boom".into()) } else { Ok(Launched { pid: Some(1), how: "fake".into() }) }
     }
-    fn find_running(&self, item: &ManagedItem) -> Option<(u32, String)> {
-        self.running.contains(&item.name).then(|| (42, item.name.clone()))
+    fn find_running(&self, item: &ManagedItem) -> Result<Option<(u32, String)>, String> {
+        Ok(self.running.contains(&item.name).then(|| (42, item.name.clone())))
     }
 }
 
@@ -144,7 +146,7 @@ struct FakeChecker {
     after: usize,
 }
 impl Checker for FakeChecker {
-    fn check(&self, c: &Condition) -> (bool, String) {
+    fn check(&self, c: &Condition, _budget: Duration) -> (bool, String) {
         let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         if c.port == 1 {
             return (false, "never".into());
@@ -179,7 +181,9 @@ fn orchestrate(t: &mut T) {
     let already = item("already", Group::Medium, 0, &[]);
     let mut off = item("off", Group::Medium, 0, &[]);
     off.enabled = false;
-    cfg.items = vec![steam, rc, clash, watt, broken, after_broken, never, already, off];
+    let mut half = item("half-taken", Group::High, 0, &[]);
+    half.pending = true;
+    cfg.items = vec![steam, rc, clash, watt, broken, after_broken, never, already, off, half];
 
     let fl = Arc::new(FakeLauncher { log: Mutex::new(vec![]), fail: vec!["broken".into()], running: vec!["already".into()], active: AtomicUsize::new(0), peak: AtomicUsize::new(0), hold: Duration::from_millis(150) });
     let fc = Arc::new(FakeChecker { calls: AtomicUsize::new(0), after: 2 });
@@ -187,6 +191,7 @@ fn orchestrate(t: &mut T) {
     let mut co = Coordinator::new(cfg, fl.clone(), fc, chrono::Local::now(), "manual", "selftest");
     co.poll_min = Duration::from_millis(50);
     co.poll_max = Duration::from_millis(100);
+    co.recheck_config = false;
     let co = Arc::new(co);
     let s = co.run(None);
     let log = fl.log.lock().unwrap().clone();
@@ -203,6 +208,7 @@ fn orchestrate(t: &mut T) {
     t.check("readiness timeout", state("never-ready") == Some(ItemState::TimedOut), state("never-ready"));
     t.check("already running is skipped", state("already") == Some(ItemState::AlreadyRunning) && at("already").is_none(), state("already"));
     t.check("disabled item untouched", state("off") == Some(ItemState::Disabled) && at("off").is_none(), state("off"));
+    t.check("half-finished take-over is never launched", at("half-taken").is_none(), at("half-taken"));
     t.check("concurrency limit 2", fl.peak.load(Ordering::SeqCst) <= 2, fl.peak.load(Ordering::SeqCst));
     t.check("whole run under 4s", start.elapsed() < Duration::from_secs(4), start.elapsed());
 }
@@ -228,15 +234,15 @@ fn system(t: &mut T, tmp: &Path) {
         }
         t.check(&format!("silent launch {}", f.extension().unwrap().to_string_lossy()), r.is_ok() && m.exists(), &r);
     }
-    t.check("generic host never counts as running", l.find_running(&ManagedItem::new("x", Target { kind: TargetKind::Exe, path: r"C:\Windows\System32\cmd.exe".into(), args: String::new(), work_dir: String::new(), ps_bypass: false, use_pwsh: false })).is_none(), "");
+    t.check("generic host never counts as running", matches!(l.find_running(&ManagedItem::new("x", Target { kind: TargetKind::Exe, path: r"C:\Windows\System32\cmd.exe".into(), args: String::new(), work_dir: String::new(), ps_bypass: false, use_pwsh: false })), Ok(None)), "");
 
     // 2. TCP condition against a local listener.
     let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = lst.local_addr().unwrap().port();
-    let ok = NetChecker.check(&Condition::parse(&format!("tcp 127.0.0.1:{port}")).unwrap());
+    let ok = NetChecker.check(&Condition::parse(&format!("tcp 127.0.0.1:{port}")).unwrap(), Duration::from_secs(2));
     drop(lst);
     t.check("tcp condition on a live port", ok.0, &ok);
-    let bad = NetChecker.check(&Condition::parse("tcp 127.0.0.1:1").unwrap());
+    let bad = NetChecker.check(&Condition::parse("tcp 127.0.0.1:1").unwrap(), Duration::from_secs(2));
     t.check("tcp condition on a closed port", !bad.0, &bad);
 
     // 3. HKCU Run value: disable, undo, take over, release — then remove everything.
@@ -272,25 +278,25 @@ fn system(t: &mut T, tmp: &Path) {
         }
         // Take over then release.
         let e = find().unwrap();
-        let mut cfg = ManagedConfig::default();
-        let tk = takeover::take_inner(&e, &mut cfg, Group::High, 0, false);
+        let _ = ManagedConfig::default().save();
+        let tk = takeover::take_inner(&e, Group::High, 0, &|_| Ok(()), false);
         let off = approved::parse(approved::read(&aref).as_deref()) == NativeState::Disabled;
         t.check("take-over disables original, keeps the value", tk.is_ok() && off && run.get_value::<String, _>(name).is_ok(), &tk.as_ref().err());
         let e2 = find();
         t.check("scan marks it managed and mine", e2.as_ref().map(|e| e.managed && e.tier == inventory::Tier::Mine).unwrap_or(false), e2.as_ref().map(|e| (e.managed, e.tier)));
         if let Ok(it) = tk {
-            let mut cfg = ManagedConfig::load();
-            let r = takeover::release(&it.id, &mut cfg);
+
+            let r = takeover::release(&it.id);
             t.check("release restores 'absent' and removes item", r.is_ok() && approved::read(&aref).is_none() && ManagedConfig::load().items.is_empty(), &r);
         }
         // A disabled entry stays disabled through take-over and release.
         let _ = approved::write(&aref, Some(&approved::compose(false)));
         let e = find().unwrap();
-        let mut cfg = ManagedConfig::default();
-        if let Ok(it) = takeover::take_inner(&e, &mut cfg, Group::High, 0, false) {
+        let _ = ManagedConfig::default().save();
+        if let Ok(it) = takeover::take_inner(&e, Group::High, 0, &|_| Ok(()), false) {
             t.check("taking over a disabled entry gives a disabled item", !it.enabled, it.enabled);
-            let mut cfg = ManagedConfig::load();
-            let _ = takeover::release(&it.id, &mut cfg);
+
+            let _ = takeover::release(&it.id);
             t.check("…and it is still disabled after release", approved::parse(approved::read(&aref).as_deref()) == NativeState::Disabled, "");
         } else {
             t.check("take over disabled entry", false, "failed");

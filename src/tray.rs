@@ -51,33 +51,82 @@ fn set_tip(s: String) {
 
 pub fn spawn_ui() {
     use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new(paths::exe()).arg("--ui").creation_flags(0x0800_0000).spawn();
+    if let Err(e) = std::process::Command::new(paths::exe()).arg("--ui").creation_flags(0x0800_0000).spawn() {
+        core::log(format!("cannot open the window: {e}"));
+        notify(t("打不开管理窗口", "Cannot open the window"), &e.to_string());
+    }
+}
+
+/// Event a second `--autostart` instance sets to make the running tray do the logon run.
+fn autostart_event() -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::Win32::System::Threading::CreateEventW;
+    let name = core::wide("Local\\LogonLoom.AutostartRequest");
+    unsafe { CreateEventW(None, false, false, PCWSTR(name.as_ptr())).ok() }
 }
 
 pub fn run(autostart: bool) -> i32 {
     let started = Instant::now();
     unsafe {
         let name = core::wide("Local\\LogonLoom.Tray");
-        let _m = CreateMutexW(None, true, PCWSTR(name.as_ptr()));
+        let m = match CreateMutexW(None, true, PCWSTR(name.as_ptr())) {
+            Ok(m) => m,
+            Err(e) => {
+                core::log(format!("tray mutex failed: {e}"));
+                if autostart {
+                    // Better a run without a tray than no run at all.
+                    autostart_run();
+                }
+                return 1;
+            }
+        };
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if !autostart {
+            if autostart {
+                // A tray the user opened earlier must still do this logon's run.
+                match autostart_event() {
+                    Some(ev) => {
+                        let _ = windows::Win32::System::Threading::SetEvent(ev);
+                        core::log("autostart: handed to the running tray");
+                    }
+                    None => {
+                        core::log("autostart: cannot signal the running tray, running here");
+                        autostart_run();
+                    }
+                }
+            } else {
                 spawn_ui();
             }
             return 0;
         }
         // Keep the mutex handle alive for the process lifetime.
-        std::mem::forget(_m);
+        let _keep = m; // HANDLE has no Drop: the mutex lives as long as the process.
     }
     core::log(format!("tray start (autostart={autostart})"));
     for n in changes::recover_pending() {
         core::log(format!("recovered: {n}"));
     }
+    for n in crate::takeover::recover() {
+        notify(t("已补完中断的接管/释放", "Finished an interrupted take-over/release"), &n);
+    }
     if let Err(e) = create_window() {
         core::log(format!("tray window failed: {e}"));
+        if autostart {
+            autostart_run();
+        }
         return 1;
     }
     if autostart {
         std::thread::spawn(autostart_run);
+    }
+    if let Some(ev) = autostart_event() {
+        let ev = ev.0 as isize;
+        std::thread::spawn(move || loop {
+            use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+            let r = unsafe { WaitForSingleObject(windows::Win32::Foundation::HANDLE(ev as *mut _), INFINITE) };
+            if r != windows::Win32::Foundation::WAIT_OBJECT_0 {
+                break;
+            }
+            autostart_run();
+        });
     }
     std::thread::spawn(monitor);
     core::log(format!("tray ready in {} ms", started.elapsed().as_millis()));
@@ -86,7 +135,15 @@ pub fn run(autostart: bool) -> i32 {
     }
     unsafe {
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            let r = GetMessageW(&mut msg, None, 0, 0).0;
+            if r == 0 {
+                break;
+            }
+            if r == -1 {
+                core::log("GetMessageW failed; tray exits");
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -97,21 +154,36 @@ pub fn run(autostart: bool) -> i32 {
 
 fn autostart_run() {
     tasks_com();
+    // One logon run at a time in this session (the event and a retried task can both arrive).
+    let Ok(_running) = core::NamedLock::acquire("AutostartRun", Duration::from_millis(0)) else {
+        core::log("autostart: a logon run is already in progress");
+        return;
+    };
     let marker = orchestrate::autostart_marker();
     if marker.exists() {
-        core::log("autostart: already ran in this logon session, skipping");
+        core::log("autostart: already completed in this logon session, skipping");
         return;
     }
-    let _ = std::fs::write(&marker, chrono::Local::now().to_rfc3339());
-    let cfg = ManagedConfig::load();
-    if cfg.items.is_empty() {
-        return;
+    let cfg = match ManagedConfig::try_load() {
+        Ok(c) => c,
+        Err(e) => {
+            core::log(format!("autostart: {e}"));
+            notify(t("启动编排没有运行", "Orchestration did not run"), &e);
+            return;
+        }
+    };
+    if !cfg.items.is_empty() {
+        let base = core::session::logon_time().unwrap_or_else(chrono::Local::now);
+        let co = Arc::new(Coordinator::new(cfg, Arc::new(SilentLauncher), Arc::new(NetChecker), base, "logon", "autostart"));
+        let s = co.run(None);
+        orchestrate::persist(&s);
+        report_run(&s);
     }
-    let base = core::session::logon_time().unwrap_or_else(chrono::Local::now);
-    let co = Arc::new(Coordinator::new(cfg, Arc::new(SilentLauncher), Arc::new(NetChecker), base, "logon", "autostart"));
-    let s = co.run(None);
-    orchestrate::persist(&s);
-    report_run(&s);
+    // Written only after the run: a crash part-way lets a retried task run again,
+    // and anything already started is then simply skipped as running.
+    if let Err(e) = std::fs::write(&marker, chrono::Local::now().to_rfc3339()) {
+        core::log(format!("autostart: cannot write marker {}: {e}", marker.display()));
+    }
 }
 
 pub fn report_run(s: &orchestrate::RunSummary) {
@@ -270,8 +342,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     ID_LAUNCH => {
                         std::thread::spawn(|| {
                             tasks_com();
-                            let s = crate::launch_now(None);
-                            report_run(&s);
+                            match crate::launch_now(None) {
+                                Ok(s) => report_run(&s),
+                                Err(e) => notify(t("没有启动", "Not launched"), &e),
+                            }
                         });
                     }
                     ID_RESCAN => {

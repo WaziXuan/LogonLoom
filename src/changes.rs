@@ -211,18 +211,24 @@ pub fn history() -> Vec<Record> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict { Restore, AlreadyRestored, Conflict }
 
-/// before = A, what we wrote = B, now = C.
+/// before = A, what we wrote = B, now = C. Strict: only an exact match counts as ours.
 pub fn judge(a: &Switch, b: &Switch, c: &Switch) -> Verdict {
     let same = |x: &Switch, y: &Switch| x.task_enabled == y.task_enabled && x.data == y.data;
     if same(c, b) {
         Verdict::Restore
     } else if same(c, a) {
         Verdict::AlreadyRestored
-    } else if a.task_path.is_none() && c.is_enabled() == b.is_enabled() && c.data.is_some() && b.data.is_some() {
-        // Explorer rewrote the timestamp but kept our on/off: still ours.
-        Verdict::Restore
     } else {
         Verdict::Conflict
+    }
+}
+
+/// For Release only: the entry belongs to LogonLoom while managed, so a re-stamped value that is still
+/// "off" (same on/off as what we wrote) may be handed back. Anything switched on meanwhile is a conflict.
+pub fn judge_release(a: &Switch, b: &Switch, c: &Switch) -> Verdict {
+    match judge(a, b, c) {
+        Verdict::Conflict if a.task_path.is_none() && !c.is_enabled() && !b.is_enabled() && c.data.is_some() && b.data.is_some() => Verdict::Restore,
+        v => v,
     }
 }
 
@@ -242,8 +248,20 @@ pub fn undo(op_id: &str) -> Result<String, String> {
             Ok(t("已经是修改前的状态了。", "Already in the original state.").into())
         }
         Verdict::Restore => {
+            // Undoing an auto-reclaim means the user wants the Windows entry on: stop reclaiming it,
+            // otherwise the watcher would switch it straight off again.
+            if rec.action == Action::AutoReclaim {
+                if let Some(mid) = rec.managed_item.as_deref() {
+                    crate::orchestrate::ManagedConfig::update(|c| {
+                        if let Some(i) = c.items.iter_mut().find(|i| i.id == mid) {
+                            i.auto_reclaim = false;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
             write(&rec.entry_id, &rec.entry_name, &rec.source, Action::Undo, now, rec.before.clone(), rec.managed_item.as_deref(), Some(&rec.op_id), "")?;
-            Ok(t("已撤销。", "Undone.").into())
+            Ok(if rec.action == Action::AutoReclaim { t("已撤销，并停止自动收回这一项。", "Undone; auto-reclaim stopped for this item.") } else { t("已撤销。", "Undone.") }.into())
         }
     }
 }

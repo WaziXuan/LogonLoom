@@ -65,7 +65,8 @@ static RECENT: Mutex<Option<HashMap<String, Vec<Instant>>>> = Mutex::new(None);
 pub fn reclaim(scan: &ScanResult, cfg: &mut ManagedConfig) -> Vec<String> {
     let mut notes = vec![];
     let mut dirty = false;
-    let ids: Vec<String> = cfg.items.iter().filter(|i| i.auto_reclaim && i.origin.is_some()).map(|i| i.id.clone()).collect();
+    let ids: Vec<String> = cfg.items.iter().filter(|i| i.auto_reclaim && i.origin.is_some() && !i.pending).map(|i| i.id.clone()).collect();
+    let mut paused: Vec<String> = vec![];
     for id in ids {
         let it = cfg.items.iter().find(|i| i.id == id).unwrap().clone();
         let o = it.origin.as_ref().unwrap();
@@ -85,6 +86,7 @@ pub fn reclaim(scan: &ScanResult, cfg: &mut ManagedConfig) -> Vec<String> {
         list.retain(|t| t.elapsed() < Duration::from_secs(60));
         if list.len() >= 3 {
             notes.push(tf!("「{}」反复重新打开自启，已暂停自动收回", "'{}' keeps re-enabling itself; auto-reclaim paused", it.name));
+            paused.push(id.clone());
             if let Some(m) = cfg.items.iter_mut().find(|i| i.id == id) {
                 m.auto_reclaim = false;
             }
@@ -100,7 +102,12 @@ pub fn reclaim(scan: &ScanResult, cfg: &mut ManagedConfig) -> Vec<String> {
         }
     }
     if dirty {
-        let _ = cfg.save();
+        let _ = ManagedConfig::update(|c| {
+            for i in c.items.iter_mut().filter(|i| paused.contains(&i.id)) {
+                i.auto_reclaim = false;
+            }
+            Ok(())
+        });
     }
     notes
 }

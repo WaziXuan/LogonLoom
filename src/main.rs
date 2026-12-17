@@ -6,6 +6,7 @@ pub mod core;
 pub mod inventory;
 pub mod orchestrate;
 pub mod selftest;
+pub mod shot;
 pub mod takeover;
 pub mod tasks;
 pub mod tray;
@@ -26,7 +27,7 @@ fn usage() -> &'static str {
   logonloom --launch-managed [名字...]  立即按编排启动 / launch managed items now
   logonloom --ui            只打开管理窗口 / open the window only
   logonloom --scan [--json] [--verify]  列出所有自启项 / list autostart entries
-  logonloom --install-task | --uninstall-task
+  logonloom --install-task | --uninstall-task [--force]
   logonloom --selftest      自检（只在临时目录和测试项上操作） / self-test"
 }
 
@@ -55,20 +56,27 @@ fn main() {
         }
         "--uninstall-task" => {
             core::attach_console();
-            report(takeover::uninstall_self_task())
+            report(takeover::uninstall_self_task(args.iter().any(|a| a == "--force")))
         }
         "--launch-managed" => {
             core::attach_console();
             let only: Vec<String> = args[1..].to_vec();
-            launch_now(if only.is_empty() { None } else { Some(only) });
-            0
+            match launch_now(if only.is_empty() { None } else { Some(only) }) {
+                Ok(s) if s.last.values().any(|x| x.is_bad()) => 2,
+                Ok(_) => 0,
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
         }
         "--take" => {
             core::attach_console();
             report(cli_take(&args[1..]))
         }
         "--ui" => {
-            ui::run();
+            let shot = args.iter().position(|a| a == "--shot").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from);
+            ui::run(shot);
             0
         }
         "--help" | "-h" | "/?" => {
@@ -154,30 +162,35 @@ fn cli_take(a: &[String]) -> Result<(), String> {
     }
     let scan = scan_now(false);
     let e = scan.entries.iter().find(|e| e.id == id).ok_or_else(|| format!("no entry {id}"))?;
-    let mut m = orchestrate::ManagedConfig::load();
-    let it = takeover::take(e, &mut m, group, delay)?;
-    let mut m = orchestrate::ManagedConfig::load();
-    let x = m.items.iter_mut().find(|x| x.id == it.id).ok_or("item vanished")?;
-    if direct && x.target.kind == orchestrate::TargetKind::Shortcut {
-        if let Some(li) = inventory::read_shortcut(&x.target.path) {
+    // Everything is decided before the Windows entry is touched.
+    let it = takeover::take(e, group, delay, &|x| {
+        if direct && x.target.kind == orchestrate::TargetKind::Shortcut {
+            let li = inventory::read_shortcut(&x.target.path).ok_or("--direct: cannot read the shortcut")?;
+            if !li.target.to_lowercase().ends_with(".exe") || !std::path::Path::new(&li.target).is_file() {
+                return Err(format!("--direct: shortcut target is not an existing .exe: {}", li.target));
+            }
             x.target = orchestrate::Target { kind: orchestrate::TargetKind::Exe, path: li.target, args: li.args, work_dir: li.work_dir, ps_bypass: false, use_pwsh: false };
         }
-    }
-    x.ready_when = ready;
-    x.auto_reclaim = reclaim;
-    println!("taken over: {} -> {:?} {} {}", x.name, x.group, x.target.path, x.target.args);
-    m.save()
+        x.ready_when = ready.clone();
+        x.auto_reclaim = reclaim;
+        Ok(())
+    })?;
+    println!("taken over: {} -> {:?} {} {}", it.name, it.group, it.target.path, it.target.args);
+    Ok(())
 }
 
 /// Manual start, base = now. Used by the CLI and by the tray menu.
-pub fn launch_now(only: Option<Vec<String>>) -> orchestrate::RunSummary {
-    let m = orchestrate::ManagedConfig::load();
-    let ids: Option<Vec<String>> = only.map(|o| o.iter().filter_map(|k| m.resolve(k).map(|i| i.id.clone())).collect());
+pub fn launch_now(only: Option<Vec<String>>) -> Result<orchestrate::RunSummary, String> {
+    let m = orchestrate::ManagedConfig::try_load()?;
+    let ids: Option<Vec<String>> = match only {
+        None => None,
+        Some(o) => Some(o.iter().map(|k| m.resolve(k).map(|i| i.id.clone()).ok_or_else(|| format!("no managed item '{k}'"))).collect::<Result<_, _>>()?),
+    };
     let c = Arc::new(orchestrate::Coordinator::new(m, Arc::new(orchestrate::SilentLauncher), Arc::new(orchestrate::NetChecker), chrono::Local::now(), "manual", "launch-managed"));
     let s = c.run(ids.as_deref());
     orchestrate::persist(&s);
     for e in &s.events {
         println!("+{:>6.2}s  {:<24} {:<18} {}", e.offset, e.item_name, e.state.label(), e.detail);
     }
-    s
+    Ok(s)
 }
