@@ -463,7 +463,7 @@ impl Checker for NetChecker {
 }
 
 fn http_check(c: &Condition) -> (bool, String) {
-    use ureq::tls::{TlsConfig, TlsProvider};
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     let proxy = if c.proxy.is_empty() {
         None
     } else {
@@ -479,7 +479,7 @@ fn http_check(c: &Condition) -> (bool, String) {
         .http_status_as_error(false)
         .max_redirects(0)
         .user_agent("LogonLoom/0.1")
-        .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).build())
+        .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build())
         .build()
         .into();
     match agent.get(&c.url).call() {

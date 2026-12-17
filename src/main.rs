@@ -35,8 +35,10 @@ fn main() {
     paths::ensure();
     let cfg = AppConfig::load();
     core::set_english(cfg.english);
-    tasks::com_init();
     let first = args.first().map(String::as_str).unwrap_or("");
+    if first != "--ui" {
+        tasks::com_init();
+    }
     let code = match first {
         "--scan" => {
             core::attach_console();
@@ -60,6 +62,10 @@ fn main() {
             let only: Vec<String> = args[1..].to_vec();
             launch_now(if only.is_empty() { None } else { Some(only) });
             0
+        }
+        "--take" => {
+            core::attach_console();
+            report(cli_take(&args[1..]))
         }
         "--ui" => {
             ui::run();
@@ -112,6 +118,55 @@ fn cli_scan(json: bool, verify: bool) {
         );
     }
     println!("-- {} entries in {} ms; errors: {:?}", r.entries.len(), r.took_ms, r.errors);
+}
+
+/// `--take <entry id> [--group High|Medium|Low|Delayed] [--delay N] [--direct] [--ready "<condition>"]... [--reclaim]`
+/// `--direct` starts the shortcut's program itself, so the item keeps working even if the program deletes its shortcut.
+fn cli_take(a: &[String]) -> Result<(), String> {
+    let id = a.first().ok_or("--take <entry id>")?.to_lowercase();
+    let mut group = orchestrate::Group::Medium;
+    let (mut delay, mut direct, mut reclaim, mut ready) = (0u32, false, false, vec![]);
+    let mut i = 1;
+    while i < a.len() {
+        match a[i].as_str() {
+            "--group" => {
+                i += 1;
+                group = match a.get(i).map(|s| s.to_lowercase()).as_deref() {
+                    Some("high") => orchestrate::Group::High,
+                    Some("low") => orchestrate::Group::Low,
+                    Some("delayed") => orchestrate::Group::Delayed,
+                    _ => orchestrate::Group::Medium,
+                };
+            }
+            "--delay" => {
+                i += 1;
+                delay = a.get(i).and_then(|s| s.parse().ok()).ok_or("--delay N")?;
+            }
+            "--direct" => direct = true,
+            "--reclaim" => reclaim = true,
+            "--ready" => {
+                i += 1;
+                ready.push(orchestrate::Condition::parse(a.get(i).ok_or("--ready <condition>")?)?);
+            }
+            x => return Err(format!("unknown option {x}")),
+        }
+        i += 1;
+    }
+    let scan = scan_now(false);
+    let e = scan.entries.iter().find(|e| e.id == id).ok_or_else(|| format!("no entry {id}"))?;
+    let mut m = orchestrate::ManagedConfig::load();
+    let it = takeover::take(e, &mut m, group, delay)?;
+    let mut m = orchestrate::ManagedConfig::load();
+    let x = m.items.iter_mut().find(|x| x.id == it.id).ok_or("item vanished")?;
+    if direct && x.target.kind == orchestrate::TargetKind::Shortcut {
+        if let Some(li) = inventory::read_shortcut(&x.target.path) {
+            x.target = orchestrate::Target { kind: orchestrate::TargetKind::Exe, path: li.target, args: li.args, work_dir: li.work_dir, ps_bypass: false, use_pwsh: false };
+        }
+    }
+    x.ready_when = ready;
+    x.auto_reclaim = reclaim;
+    println!("taken over: {} -> {:?} {} {}", x.name, x.group, x.target.path, x.target.args);
+    m.save()
 }
 
 /// Manual start, base = now. Used by the CLI and by the tray menu.
