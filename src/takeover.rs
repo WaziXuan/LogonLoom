@@ -11,7 +11,7 @@ use std::time::Duration;
 use crate::changes::{self, Action, Switch, Verdict};
 use crate::core::{self, paths, t};
 use crate::inventory::{NativeState, SourceKind, StartupEntry};
-use crate::orchestrate::{Group, ManagedConfig, ManagedItem, Origin, Target, TargetKind};
+use crate::orchestrate::{launch_lock, resolve_exe, Group, ManagedConfig, ManagedItem, Origin, Target, TargetKind};
 use crate::tasks;
 use crate::tf;
 
@@ -25,7 +25,7 @@ fn kind_for(path: &str) -> TargetKind {
     }
 }
 
-fn op_lock() -> Result<core::NamedLock, String> {
+pub fn op_lock() -> Result<core::NamedLock, String> {
     core::NamedLock::acquire("Takeover", Duration::from_secs(30))
 }
 
@@ -39,6 +39,8 @@ pub fn take_inner(e: &StartupEntry, group: Group, delay: u32, customize: &dyn Fn
     if !e.can_take_over {
         return Err(if e.toggle_block.is_empty() { t("这个入口暂不支持接管", "this entry cannot be taken over yet").into() } else { e.toggle_block.clone() });
     }
+    // Held from the logon-task check to the end, so the task cannot be removed in between.
+    let _op = op_lock()?;
     if require_self_task && (self_task_problem().is_some() || !self_task_installed()) {
         return Err(t("请先在「设置」里打开「登录时启动 LogonLoom」，否则接管后这个程序下次开机就不会启动了。", "Turn on 'Start LogonLoom at logon' first, otherwise the program would no longer start.").into());
     }
@@ -48,7 +50,6 @@ pub fn take_inner(e: &StartupEntry, group: Group, delay: u32, customize: &dyn Fn
         let exe = e.exe.clone().ok_or(t("找不到程序路径", "no program path"))?;
         Target { kind: kind_for(&exe), path: exe, args: e.args.clone(), work_dir: e.work_dir.clone(), ps_bypass: false, use_pwsh: false }
     };
-    let _op = op_lock()?;
     let before = changes::capture(e)?;
     let was_on = before.is_enabled() && e.state != NativeState::Disabled;
     let mut item = ManagedItem::new(&e.name, target);
@@ -64,6 +65,15 @@ pub fn take_inner(e: &StartupEntry, group: Group, delay: u32, customize: &dyn Fn
     customize(&mut item)?;
     if item.target.path.trim().is_empty() {
         return Err(t("目标程序路径为空", "empty target path").into());
+    }
+    // Only take what we will really be able to start: after this, Windows no longer does.
+    if item.target.kind == TargetKind::Shortcut && item.running_match.trim().is_empty() && resolve_exe(&item.target).is_none() {
+        return Err(t("这个快捷方式指向的不是 .exe，无法判断它是否已在运行，没有接管。", "This shortcut does not point to an .exe, so a running copy cannot be recognised; not taken over.").into());
+    }
+    if let Some(x) = resolve_exe(&item.target) {
+        if !std::path::Path::new(&x).is_file() {
+            return Err(tf!("程序文件不存在：{}", "program file is missing: {}", x));
+        }
     }
     // Phase 1: saved but pending (never launched).
     ManagedConfig::update(|cfg| {
@@ -94,10 +104,14 @@ pub fn take_inner(e: &StartupEntry, group: Group, delay: u32, customize: &dyn Fn
             Ok(out)
         }
         Err(err) => {
-            let _ = ManagedConfig::update(|cfg| {
-                cfg.items.retain(|i| i.id != item.id);
-                Ok(())
-            });
+            // Forget the item only when Windows certainly still starts the program.
+            // Otherwise it stays pending and `recover` settles it.
+            if changes::read_like(&before).is_ok_and(|s| s.is_enabled()) {
+                let _ = ManagedConfig::update(|cfg| {
+                    cfg.items.retain(|i| i.id != item.id);
+                    Ok(())
+                });
+            }
             Err(err)
         }
     }
@@ -120,6 +134,8 @@ pub fn release(item_id: &str) -> Result<String, String> {
         })?;
         return Ok(t("自定义项目已删除。", "Custom item removed.").into());
     };
+    // No run may be about to launch it while it changes hands.
+    let _launch = launch_lock(&item, Duration::from_secs(20))?;
     let now: Switch = changes::read_like(&o.original)?;
     let verdict = changes::judge_release(&o.original, &o.disabled, &now);
     if verdict == Verdict::Conflict {
@@ -127,7 +143,9 @@ pub fn release(item_id: &str) -> Result<String, String> {
     }
     // Phase 1: pending — no run will launch it from now on.
     ManagedConfig::update(|cfg| {
-        cfg.items.iter_mut().find(|i| i.id == item.id).ok_or(t("找不到这一项", "item not found"))?.pending = true;
+        let i = cfg.items.iter_mut().find(|i| i.id == item.id).ok_or(t("找不到这一项", "item not found"))?;
+        i.pending = true;
+        i.releasing = true;
         Ok(())
     })?;
     // Phase 2: restore the Windows entry.
@@ -143,22 +161,30 @@ pub fn release(item_id: &str) -> Result<String, String> {
                 cfg.items.retain(|i| i.id != item.id);
                 Ok(())
             })?;
+            if o.original.is_enabled() && o.location.to_lowercase().ends_with(".lnk") && !std::path::Path::new(&o.location).exists() {
+                return Ok(tf!("{} 但原来的快捷方式已经不在了，Windows 不会启动它：{}", "{} But the original shortcut is gone, so Windows will not start it: {}", m, o.location));
+            }
             Ok(m)
         }
         Err(e) => {
-            let _ = ManagedConfig::update(|cfg| {
-                if let Some(i) = cfg.items.iter_mut().find(|i| i.id == item.id) {
-                    i.pending = false;
-                }
-                Ok(())
-            });
+            // Ours again only when the Windows entry is certainly off; otherwise `recover` settles it.
+            if changes::read_like(&o.original).is_ok_and(|s| !s.is_enabled()) {
+                let _ = ManagedConfig::update(|cfg| {
+                    if let Some(i) = cfg.items.iter_mut().find(|i| i.id == item.id) {
+                        i.pending = false;
+                        i.releasing = false;
+                    }
+                    Ok(())
+                });
+            }
             Err(e)
         }
     }
 }
 
 /// Settle half-finished take-overs / releases after a crash. The Windows entry decides:
-/// still off → the item is (still) ours; back on → the item is removed.
+/// back on → the item is removed; still off → the item is (still) ours, except when it was being
+/// released and the entry had been off from the start: then the release is simply finished.
 pub fn recover() -> Vec<String> {
     let Ok(_op) = op_lock() else { return vec![] };
     let Ok(cfg) = ManagedConfig::try_load() else { return vec![] };
@@ -173,18 +199,29 @@ pub fn recover() -> Vec<String> {
                 keep.push(it);
                 continue;
             }
-            let on = it.origin.as_ref().map(|o| changes::read_like(&o.original).map(|s| s.is_enabled()));
-            match on {
-                Some(Ok(false)) => {
-                    let now = it.origin.as_ref().map(|o| changes::read_like(&o.original));
-                    if let (Some(o), Some(Ok(now))) = (it.origin.as_mut(), now) {
-                        o.disabled = now;
+            // Read once; judge and store the same value.
+            let now = it.origin.as_ref().map(|o| changes::read_like(&o.original));
+            let was_on = it.origin.as_ref().is_some_and(|o| o.original.is_enabled());
+            match now {
+                Some(Ok(s)) if it.releasing && !s.is_enabled() && !was_on => {
+                    notes.push(tf!("「{}」：释放已完成（原入口本来就是关的）", "'{}': release completed (the entry was off from the start)", it.name));
+                }
+                Some(Ok(s)) if !s.is_enabled() => {
+                    if it.releasing {
+                        notes.push(tf!("「{}」：上次释放没有完成，仍由 LogonLoom 启动", "'{}': the release did not complete; LogonLoom keeps starting it", it.name));
+                        it.pending = false;
+                        it.releasing = false;
+                        keep.push(it);
+                        continue;
+                    }
+                    if let Some(o) = it.origin.as_mut() {
+                        o.disabled = s;
                     }
                     it.pending = false;
                     notes.push(tf!("「{}」：接管已完成（程序意外中断后补完）", "'{}': take-over completed after an interruption", it.name));
                     keep.push(it);
                 }
-                Some(Ok(true)) | None => {
+                Some(Ok(_)) | None => {
                     notes.push(tf!("「{}」：Windows 自启是开的，已从编排移除（程序意外中断后补完）", "'{}': the Windows entry is on, removed from orchestration", it.name));
                 }
                 Some(Err(e)) => {
@@ -229,7 +266,8 @@ pub fn self_task_problem() -> Option<String> {
     let Some(a) = ti.exec_actions.iter().find(|a| exe_matches(&a.path)) else {
         return Some(tf!("LogonLoom 的登录任务指向别的位置：{}", "LogonLoom's logon task points elsewhere: {}", ti.exec_actions.iter().map(|a| a.path.clone()).collect::<Vec<_>>().join(", ")));
     };
-    if !a.args.split_whitespace().any(|x| x.eq_ignore_ascii_case("--autostart")) {
+    // Exactly how `main` reads it: first argument, case-sensitive.
+    if a.args.split_whitespace().next() != Some("--autostart") {
         return Some(tf!("LogonLoom 的登录任务参数不对（{}），应为 --autostart", "LogonLoom's logon task has wrong arguments ({}); expected --autostart", a.args));
     }
     if !ti.triggers.iter().any(|tr| tr.0 == tasks::TRIGGER_LOGON && tr.1) {
@@ -258,8 +296,9 @@ pub fn install_self_task() -> Result<(), String> {
 
 /// Refuses while programs are handed to LogonLoom (they would silently stop starting), unless `force`.
 pub fn uninstall_self_task(force: bool) -> Result<(), String> {
+    let _op = op_lock()?;
     if !force {
-        let names: Vec<String> = ManagedConfig::load().items.iter().filter(|i| i.origin.is_some()).map(|i| i.name.clone()).collect();
+        let names: Vec<String> = ManagedConfig::try_load()?.items.iter().filter(|i| i.origin.is_some()).map(|i| i.name.clone()).collect();
         if !names.is_empty() {
             return Err(tf!("还有程序交给了 LogonLoom（{}）。先在「启动编排」里释放它们，否则删掉登录任务后它们开机就不启动了。", "Programs are still managed ({}). Release them first, or they will stop starting at logon.", names.join("、")));
         }

@@ -101,8 +101,25 @@ pub mod approved {
 
     /// Raw 12-byte value, or None when absent (absent = enabled).
     pub fn read(r: &ApprovedRef) -> Option<Vec<u8>> {
-        let k = hive(r.machine).open_subkey_with_flags(format!("{BASE}\\{}", r.sub_key), KEY_READ | KEY_WOW64_64KEY).ok()?;
-        k.get_raw_value(&r.value_name).ok().map(|v| v.bytes.into_owned())
+        try_read(r).ok().flatten()
+    }
+
+    /// Like `read`, but "could not read" is an error instead of looking like "absent = enabled".
+    pub fn try_read(r: &ApprovedRef) -> std::io::Result<Option<Vec<u8>>> {
+        let absent = |e: std::io::Error| if e.kind() == std::io::ErrorKind::NotFound { Ok(None) } else { Err(e) };
+        let k = match hive(r.machine).open_subkey_with_flags(format!("{BASE}\\{}", r.sub_key), KEY_READ | KEY_WOW64_64KEY) {
+            Ok(k) => k,
+            Err(e) => return absent(e),
+        };
+        match k.get_raw_value(&r.value_name) {
+            Ok(v) => Ok(Some(v.bytes.into_owned())),
+            Err(e) => absent(e),
+        }
+    }
+
+    /// On/off for display; unreadable = Unknown.
+    pub fn state(r: &ApprovedRef) -> NativeState {
+        try_read(r).map(|d| parse(d.as_deref())).unwrap_or(NativeState::Unknown)
     }
 
     pub fn parse(data: Option<&[u8]>) -> NativeState {
@@ -332,7 +349,7 @@ fn scan_run(r: &mut ScanResult) {
             e.ambiguous_path = p.ambiguous;
             if !ap.is_empty() {
                 let a = ApprovedRef { machine, sub_key: ap.into(), value_name: name };
-                e.state = approved::parse(approved::read(&a).as_deref());
+                e.state = approved::state(&a);
                 e.approved = Some(a);
             }
             r.entries.push(e);
@@ -368,7 +385,7 @@ fn scan_folders(r: &mut ScanResult) {
                 e.exe = Some(ps.clone());
             }
             let a = ApprovedRef { machine, sub_key: "StartupFolder".into(), value_name: fname };
-            e.state = approved::parse(approved::read(&a).as_deref());
+            e.state = approved::state(&a);
             e.approved = Some(a);
             r.entries.push(e);
         }

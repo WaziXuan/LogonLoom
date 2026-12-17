@@ -108,7 +108,7 @@ pub fn capture(e: &StartupEntry) -> Result<Switch, String> {
         }
         _ => {
             let a = e.approved.clone().ok_or_else(|| t("这个入口没有开关", "this entry has no switch").to_string())?;
-            let d = approved::read(&a);
+            let d = approved::try_read(&a).map_err(|x| tf!("读不到开关状态：{}", "cannot read the switch: {}", x))?;
             Ok(Switch { approved: Some(a), data: d.map(|x| b64::enc(&x)), ..Default::default() })
         }
     }
@@ -121,7 +121,7 @@ pub fn read_like(s: &Switch) -> Result<Switch, String> {
         return Ok(Switch { task_path: Some(p.clone()), task_enabled: Some(en), ..Default::default() });
     }
     let a = s.approved.clone().ok_or("empty switch")?;
-    let d = approved::read(&a);
+    let d = approved::try_read(&a).map_err(|x| tf!("读不到开关状态：{}", "cannot read the switch: {}", x))?;
     Ok(Switch { approved: Some(a), data: d.map(|x| b64::enc(&x)), ..Default::default() })
 }
 
@@ -145,6 +145,7 @@ pub fn set_enabled(e: &StartupEntry, enabled: bool, action: Action, managed_item
     if !e.can_toggle {
         return Err(if e.toggle_block.is_empty() { t("这个入口不能开关", "cannot toggle").into() } else { e.toggle_block.clone() });
     }
+
     let before = capture(e)?;
     let after = target(&before, enabled);
     write(&e.id, &e.name, &e.source_label, action, before, after, managed_item, None, note)
@@ -240,28 +241,33 @@ pub fn undo(op_id: &str) -> Result<String, String> {
     if matches!(rec.action, Action::TakeOver | Action::Release) {
         return Err(t("接管/释放请在「启动编排」里用「释放」处理", "use Release in the orchestration tab").into());
     }
+    // Serialised with take-over, release and auto-reclaim.
+    let _op = crate::takeover::op_lock()?;
     let now = read_like(&rec.after)?;
-    match judge(&rec.before, &rec.after, &now) {
+    let verdict = judge(&rec.before, &rec.after, &now);
+    // Undoing an auto-reclaim hands starting back to Windows, so LogonLoom must stop starting the item
+    // too (and stop reclaiming it) — otherwise both would start it. Paused first: never two starters.
+    if rec.action == Action::AutoReclaim && verdict != Verdict::Conflict {
+        if let Some(mid) = rec.managed_item.as_deref() {
+            crate::orchestrate::ManagedConfig::update(|c| {
+                if let Some(i) = c.items.iter_mut().find(|i| i.id == mid) {
+                    i.auto_reclaim = false;
+                    i.enabled = false;
+                }
+                Ok(())
+            })?;
+        }
+    }
+    match verdict {
         Verdict::Conflict => Err(tf!("这个开关之后被别的程序改过（现在是 {}），为避免覆盖没有撤销。", "Changed by something else since (now {}); not undone.", now.describe())),
         Verdict::AlreadyRestored => {
             write(&rec.entry_id, &rec.entry_name, &rec.source, Action::Undo, now.clone(), now, rec.managed_item.as_deref(), Some(&rec.op_id), t("已是原状态", "already original"))?;
             Ok(t("已经是修改前的状态了。", "Already in the original state.").into())
         }
         Verdict::Restore => {
-            // Undoing an auto-reclaim means the user wants the Windows entry on: stop reclaiming it,
-            // otherwise the watcher would switch it straight off again.
-            if rec.action == Action::AutoReclaim {
-                if let Some(mid) = rec.managed_item.as_deref() {
-                    crate::orchestrate::ManagedConfig::update(|c| {
-                        if let Some(i) = c.items.iter_mut().find(|i| i.id == mid) {
-                            i.auto_reclaim = false;
-                        }
-                        Ok(())
-                    })?;
-                }
-            }
+
             write(&rec.entry_id, &rec.entry_name, &rec.source, Action::Undo, now, rec.before.clone(), rec.managed_item.as_deref(), Some(&rec.op_id), "")?;
-            Ok(if rec.action == Action::AutoReclaim { t("已撤销，并停止自动收回这一项。", "Undone; auto-reclaim stopped for this item.") } else { t("已撤销。", "Undone.") }.into())
+            Ok(if rec.action == Action::AutoReclaim { t("已撤销：改由 Windows 启动，LogonLoom 里的这一项已暂停。", "Undone: Windows starts it again; the LogonLoom item is paused.") } else { t("已撤销。", "Undone.") }.into())
         }
     }
 }

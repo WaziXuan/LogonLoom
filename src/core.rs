@@ -131,7 +131,7 @@ fn bak(p: &Path) -> PathBuf {
 }
 
 /// Atomic save: write a unique temp file, flush, keep the previous good file as .bak, rename over.
-pub fn save_json<T: Serialize>(path: &Path, v: &T) -> std::io::Result<()> {
+pub fn save_json<T: Serialize + DeserializeOwned>(path: &Path, v: &T) -> std::io::Result<()> {
     use std::sync::atomic::AtomicU64;
     static N: AtomicU64 = AtomicU64::new(0);
     if let Some(d) = path.parent() {
@@ -145,8 +145,8 @@ pub fn save_json<T: Serialize>(path: &Path, v: &T) -> std::io::Result<()> {
         f.write_all(serde_json::to_string_pretty(v)?.as_bytes())?;
         f.sync_all()?;
     }
-    // Only a file that still parses may become the backup; never copy a damaged file over a good backup.
-    if fs::read_to_string(path).ok().map(|s| serde_json::from_str::<serde_json::Value>(&s).is_ok()).unwrap_or(false) {
+    // Only a file that still loads as this type may become the backup; never copy a damaged file over a good one.
+    if fs::read_to_string(path).ok().map(|s| serde_json::from_str::<T>(&s).is_ok()).unwrap_or(false) {
         let _ = fs::copy(path, bak(path));
     }
     let r = fs::rename(&tmp, path);
@@ -167,6 +167,10 @@ impl NamedLock {
         unsafe {
             let h = CreateMutexW(None, false, windows::core::PCWSTR(w.as_ptr())).map_err(|e| format!("lock {name}: {e}"))?;
             let r = WaitForSingleObject(h, timeout.as_millis().min(u32::MAX as u128 - 1) as u32);
+            if r == WAIT_ABANDONED {
+                // The previous holder died; half-done work is marked in managed.json and settled by `takeover::recover`.
+                log(format!("lock {name} was abandoned by a process that died"));
+            }
             if r == WAIT_OBJECT_0 || r == WAIT_ABANDONED {
                 Ok(NamedLock(h))
             } else {
@@ -451,7 +455,11 @@ pub mod procs {
                     if ProcessIdToSessionId(e.th32ProcessID, &mut ps).is_ok() && ps == sid {
                         out.push(Proc { pid: e.th32ProcessID, name: from_wide(&e.szExeFile), path: None });
                     }
-                    if Process32NextW(snap, &mut e).is_err() {
+                    if let Err(err) = Process32NextW(snap, &mut e) {
+                        if err.code() != windows::Win32::Foundation::ERROR_NO_MORE_FILES.to_hresult() {
+                            let _ = CloseHandle(snap);
+                            return Err(format!("process snapshot cut short: {err}"));
+                        }
                         break;
                     }
                 }
@@ -488,9 +496,10 @@ pub mod procs {
             return Ok(None);
         }
         let is_path = m.contains('\\');
-        let want_name = Path::new(&m).file_name().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let want_name = if want_name.ends_with(".exe") { want_name } else { format!("{want_name}.exe") };
         let want_path = normalize(&m);
+        // From the long form, so an 8.3 file name still finds the process.
+        let want_name = Path::new(if is_path { &want_path } else { &m }).file_name().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let want_name = if want_name.ends_with(".exe") { want_name } else { format!("{want_name}.exe") };
         let mut unknown = None;
         for mut p in in_session_checked()? {
             if p.name.to_lowercase() != want_name {

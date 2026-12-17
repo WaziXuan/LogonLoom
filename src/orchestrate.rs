@@ -204,6 +204,9 @@ pub struct ManagedItem {
     /// A take-over or release is half done; never launched. `takeover::recover` finishes or rolls it back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pending: bool,
+    /// Which way a pending item was going: true = being handed back to Windows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub releasing: bool,
 }
 fn yes() -> bool { true }
 fn default_timeout() -> u32 { 120 }
@@ -213,7 +216,7 @@ impl ManagedItem {
         ManagedItem {
             id: core::new_id()[..12].to_string(), name: name.into(), enabled: true, group: Group::Medium, order: 0, delay_seconds: 0, target,
             skip_if_running: true, running_match: String::new(), depends_on: vec![], wait_for: vec![], ready_when: vec![], timeout_seconds: 120,
-            auto_reclaim: false, origin: None, notes: String::new(), pending: false,
+            auto_reclaim: false, origin: None, notes: String::new(), pending: false, releasing: false,
         }
     }
 }
@@ -364,8 +367,24 @@ pub fn resolve_exe(t: &Target) -> Option<String> {
     }
 }
 
+/// Cross-process lock per target program. The key is the program itself, never the match rule, so two
+/// items (or a run and a release) that mean the same program always share it.
+pub fn launch_lock(it: &ManagedItem, wait: Duration) -> Result<core::NamedLock, String> {
+    let key = match resolve_exe(&it.target) {
+        Some(x) if !procs::is_generic_host(&x) => procs::normalize(&x),
+        Some(x) => format!("{}|{}", procs::normalize(&x), it.target.args),
+        None => procs::normalize(&expand_env(&it.target.path)),
+    };
+    // FNV-1a: stable across builds, so two LogonLoom versions still share the lock.
+    let h = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+    core::NamedLock::acquire(&format!("Launch.{h:016x}"), wait)
+}
+
 impl Launcher for SilentLauncher {
     fn find_running(&self, item: &ManagedItem) -> Result<Option<(u32, String)>, String> {
+        if item.target.kind == TargetKind::Task && item.running_match.trim().is_empty() {
+            return Ok(tasks::is_running(&item.target.path)?.then(|| (0, item.target.path.clone())));
+        }
         let m = if item.running_match.trim().is_empty() {
             let exe = match resolve_exe(&item.target) {
                 Some(x) => x,
@@ -678,12 +697,6 @@ impl Coordinator {
         let mut g = m.lock().unwrap();
         g.1.insert(key.clone());
         loop {
-            if g.0 > 0 && g.1.first() == Some(&key) {
-                g.0 -= 1;
-                g.1.remove(&key);
-                cv.notify_all();
-                return true;
-            }
             let now = Instant::now();
             let cancelled = self.cancel.load(Ordering::Relaxed);
             if now >= deadline || cancelled {
@@ -697,6 +710,12 @@ impl Coordinator {
                 }
                 return false;
             }
+            if g.0 > 0 && g.1.first() == Some(&key) {
+                g.0 -= 1;
+                g.1.remove(&key);
+                cv.notify_all();
+                return true;
+            }
             g = cv.wait_timeout(g, (deadline - now).min(Duration::from_millis(250))).unwrap().0;
         }
     }
@@ -707,31 +726,20 @@ impl Coordinator {
         cv.notify_all();
     }
 
-    /// Cross-process lock per target program (same program = same lock, whatever item or process asks).
-    fn launch_lock(&self, it: &ManagedItem) -> Result<core::NamedLock, String> {
-
-        let key = if !it.running_match.trim().is_empty() {
-            it.running_match.trim().to_lowercase()
-        } else {
-            resolve_exe(&it.target).map(|x| procs::normalize(&x)).unwrap_or_else(|| it.target.path.to_lowercase())
-        };
-        // FNV-1a: stable across builds, so two LogonLoom versions still share the lock.
-        let h = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
-
-        core::NamedLock::acquire(&format!("Launch.{h:016x}"), Duration::from_secs(60))
-    }
-
-    /// Why an item must not be launched any more (released, paused or half taken over since the run began).
-    fn no_longer_wanted(&self, it: &ManagedItem) -> Option<String> {
+    /// Err = do not launch any more (released, paused, retargeted or half taken over since the run began,
+    /// or the config cannot be read to find out).
+    fn still_wanted(&self, it: &ManagedItem) -> Result<(), (ItemState, String)> {
         if !self.recheck_config {
-            return None;
+            return Ok(());
         }
-        let cfg = ManagedConfig::try_load().ok()?;
+        let cfg = ManagedConfig::try_load().map_err(|e| (ItemState::Blocked, e))?;
+        let cancelled = |s: &str| Err((ItemState::Cancelled, s.to_string()));
         match cfg.items.iter().find(|x| x.id == it.id) {
-            None => Some(t("已经不在编排里（被释放或删除）", "no longer managed (released or removed)").into()),
-            Some(x) if !x.enabled => Some(t("已被暂停", "paused meanwhile").into()),
-            Some(x) if x.pending => Some(t("接管或释放还没完成", "take-over or release in progress").into()),
-            _ => None,
+            None => cancelled(t("已经不在编排里（被释放或删除）", "no longer managed (released or removed)")),
+            Some(x) if !x.enabled => cancelled(t("已被暂停", "paused meanwhile")),
+            Some(x) if x.pending => cancelled(t("接管或释放还没完成", "take-over or release in progress")),
+            Some(x) if serde_json::to_string(&x.target).ok() != serde_json::to_string(&it.target).ok() => cancelled(t("启动目标刚被改过，请重新运行", "its target was just edited; run again")),
+            _ => Ok(()),
         }
     }
 
@@ -756,7 +764,12 @@ impl Coordinator {
         items.sort_by_key(|i| (i.group, i.order));
         let mut handles = vec![];
         for it in items {
-            if !it.enabled || it.pending {
+            if it.pending {
+                self.emit(&it, ItemState::Blocked, t("接管或释放没有完成，先没有启动", "unfinished take-over or release; not started"), None);
+                self.set_ready(&it.id, false);
+                continue;
+            }
+            if !it.enabled {
                 self.emit(&it, ItemState::Disabled, "", None);
                 self.set_ready(&it.id, false);
                 continue;
@@ -839,9 +852,17 @@ impl Coordinator {
 
         // 4. Launch. Cheap early check first (no slot needed when it already runs) ...
         if it.skip_if_running {
-            match self.launcher.find_running(it) {
+            // "Cannot tell" right after logon is usually momentary: ask again a few times before giving up.
+            let mut found = self.launcher.find_running(it);
+            for _ in 0..5 {
+                if found.is_ok() || !self.sleep_until(Instant::now() + Duration::from_secs(1)) {
+                    break;
+                }
+                found = self.launcher.find_running(it);
+            }
+            match found {
                 Ok(Some((pid, path))) => {
-                    self.emit(it, ItemState::AlreadyRunning, path, Some(pid));
+                    self.emit(it, ItemState::AlreadyRunning, path, (pid != 0).then_some(pid));
                     return self.readiness(it, timeout);
                 }
                 Ok(None) => {}
@@ -857,7 +878,8 @@ impl Coordinator {
         }
         // ... then the cross-process launch lock, and check again under it: a manual "launch now", a CLI run
         // and the logon run can never both start the same program.
-        let lock = match self.launch_lock(it) {
+        let left = deadline.saturating_duration_since(Instant::now()).clamp(Duration::from_secs(1), Duration::from_secs(60));
+        let lock = match launch_lock(it, left) {
             Ok(l) => l,
             Err(e) => {
                 self.give_slot();
@@ -865,10 +887,10 @@ impl Coordinator {
                 return false;
             }
         };
-        if let Some(why) = self.no_longer_wanted(it) {
+        if let Err((state, why)) = self.still_wanted(it) {
             drop(lock);
             self.give_slot();
-            self.emit(it, ItemState::Cancelled, why, None);
+            self.emit(it, state, why, None);
             return false;
         }
         if it.skip_if_running {
@@ -876,7 +898,7 @@ impl Coordinator {
                 Ok(Some((pid, path))) => {
                     drop(lock);
                     self.give_slot();
-                    self.emit(it, ItemState::AlreadyRunning, path, Some(pid));
+                    self.emit(it, ItemState::AlreadyRunning, path, (pid != 0).then_some(pid));
                     return self.readiness(it, timeout);
                 }
                 Ok(None) => {}
@@ -927,7 +949,11 @@ impl Coordinator {
             }
             let failed = conds.iter().find(|c| !self.checker.check(c, deadline.saturating_duration_since(Instant::now())).0);
             match failed {
-                None => return true,
+                None if Instant::now() <= deadline => return true,
+                None => {
+                    self.emit(it, ItemState::TimedOut, t("就绪检查超过了时限", "readiness check passed the deadline"), None);
+                    return false;
+                }
                 Some(c) if Instant::now() >= deadline => {
                     self.emit(it, ItemState::TimedOut, tf!("{} 后来又不成立了", "{} stopped holding", c), None);
                     return false;
@@ -1000,7 +1026,8 @@ pub fn recent_runs(n: usize) -> Vec<RunSummary> {
 }
 
 /// Marker so a restarted autostart in the same logon session does not launch everything again.
-pub fn autostart_marker() -> std::path::PathBuf {
-    let logon = core::session::logon_time().map(|t| t.format("%Y%m%d%H%M%S").to_string()).unwrap_or_else(|| "unknown".into());
-    paths::sessions_dir().join(format!("auto-s{}-{}.done", core::session::current_id(), logon))
+/// None when the logon time is unknown: then nothing is skipped (running programs are, as always).
+pub fn autostart_marker() -> Option<std::path::PathBuf> {
+    let logon = core::session::logon_time()?.format("%Y%m%d%H%M%S").to_string();
+    Some(paths::sessions_dir().join(format!("auto-s{}-{}.done", core::session::current_id(), logon)))
 }

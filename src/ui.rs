@@ -55,7 +55,7 @@ pub fn run(shot: Option<std::path::PathBuf>) {
     }
     let size = if shot.is_some() { [1280.0, 800.0] } else { [1180.0, 760.0] };
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("LogonLoom").with_inner_size(size).with_min_inner_size([860.0, 480.0]),
+        viewport: egui::ViewportBuilder::default().with_icon(egui::IconData { rgba: crate::icon::render(64, false), width: 64, height: 64 }).with_title("LogonLoom").with_inner_size(size).with_min_inner_size([860.0, 480.0]),
         ..Default::default()
     };
     if let Err(e) = eframe::run_native("LogonLoom", opts, Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, shot))))) {
@@ -102,6 +102,7 @@ const I_CHEV_D: char = '\u{E70D}';
 const I_CHEV_R: char = '\u{E76C}';
 const I_COPY: char = '\u{E8C8}';
 const I_CLOSE: char = '\u{E711}';
+const I_SEARCH: char = '\u{E721}';
 const I_UP: char = '\u{E74A}';
 const I_DOWN: char = '\u{E74B}';
 
@@ -502,6 +503,8 @@ enum InvFilter { All, Problems, Managed }
 
 struct Editor {
     item: ManagedItem,
+    /// As it was when the editor opened: untouched switches keep whatever is on disk by now.
+    orig: ManagedItem,
     is_new: bool,
     deps: String,
     wait_for: String,
@@ -552,6 +555,10 @@ struct App {
     tl_sel: Option<String>,
     history: Vec<changes::Record>,
     hist_undoable: bool,
+    hist_open: Option<String>,
+    logo: Option<egui::TextureHandle>,
+    /// False until the first scan has looked at the logon task: nothing is claimed about it before that.
+    task_known: bool,
     task_installed: bool,
     task_problem: Option<String>,
     shot: Option<Shot>,
@@ -584,6 +591,9 @@ impl App {
             tl_sel: None,
             history: vec![],
             hist_undoable: false,
+            hist_open: None,
+            logo: None,
+            task_known: false,
             task_installed: false,
             task_problem: None,
             shot: shot.map(|dir| Shot { dir, idx: 0, frames: 0, waiting: false }),
@@ -639,6 +649,32 @@ impl App {
         self.refresh_all(ctx, false);
     }
 
+    /// Ctrl+F search · F5 / Ctrl+R rescan · Ctrl+1..5 pages · Esc closes the detail panel, then clears the search.
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::{Key, Modifiers};
+        if self.editor.is_some() || self.take.is_some() || self.confirm.is_some() {
+            return;
+        }
+        let hit = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        if hit(Modifiers::COMMAND, Key::F) {
+            self.tab = Tab::Inventory;
+            ctx.memory_mut(|m| m.request_focus(Id::new("search")));
+        }
+        if (hit(Modifiers::COMMAND, Key::R) || hit(Modifiers::NONE, Key::F5)) && self.scan_rx.is_none() {
+            self.refresh_all(ctx, false);
+        }
+        for (k, tab) in [(Key::Num1, Tab::Inventory), (Key::Num2, Tab::Managed), (Key::Num3, Tab::Timeline), (Key::Num4, Tab::History), (Key::Num5, Tab::Settings)] {
+            if hit(Modifiers::COMMAND, k) {
+                self.tab = tab;
+            }
+        }
+        if self.tab == Tab::Inventory && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.selected.take().is_none() {
+                self.filter.clear();
+            }
+        }
+    }
+
     fn problems(&self) -> usize {
         self.scan.as_ref().map(|s| s.entries.iter().filter(|e| e.tier != Tier::Windows && is_problem(e)).count()).unwrap_or(0)
     }
@@ -648,7 +684,12 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if let Some(rx) = &self.scan_rx {
-            if let Ok((r, ti, tp)) = rx.try_recv() {
+            let got = rx.try_recv();
+            if matches!(got, Err(std::sync::mpsc::TryRecvError::Disconnected)) {
+                self.scan_rx = None;
+                self.toast(&ctx, t("扫描没有完成，请重新扫描", "The scan did not finish; rescan"), Tone::Red, None);
+            } else if let Ok((r, ti, tp)) = got {
+                self.task_known = true;
                 self.task_installed = ti;
                 self.task_problem = tp;
                 self.scan = Some(r);
@@ -658,6 +699,7 @@ impl eframe::App for App {
                 }
             }
         }
+        self.shortcuts(&ctx);
         self.sidebar(ui, &ctx);
         egui::CentralPanel::default().frame(Frame::new().fill(BG).inner_margin(Margin { left: 28, right: 28, top: 22, bottom: 16 })).show(ui, |ui| {
             if self.tab != Tab::Settings {
@@ -712,9 +754,12 @@ impl App {
         let last_bad = self.runs.first().map(|r| r.last.values().filter(|s| s.is_bad()).count());
         let resp = egui::Panel::left("nav").exact_size(212.0).resizable(false).frame(Frame::new().fill(SIDEBAR).inner_margin(Margin { left: 12, right: 12, top: 18, bottom: 14 })).show(ui, |ui| {
             ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
-                ui.painter().rect_filled(r, 7, ACCENT_FILL);
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, "L", FontId::new(15.0, semibold()), Color32::WHITE);
+                let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+                let logo = self.logo.get_or_insert_with(|| {
+                    let img = egui::ColorImage::from_rgba_unmultiplied([90, 90], &crate::icon::render(90, false));
+                    ctx.load_texture("logo", img, egui::TextureOptions::LINEAR)
+                });
+                ui.painter().image(logo.id(), r, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.label(sbt("LogonLoom", 15.0, TEXT));
@@ -754,14 +799,16 @@ impl App {
                         }
                     });
                 });
-                let (label, tone) = if self.task_problem.is_some() {
+                let (label, tone) = if !self.task_known {
+                    (t("正在检查登录任务…", "Checking logon task…"), Tone::Gray)
+                } else if self.task_problem.is_some() {
                     (t("登录任务有问题", "Logon task needs repair"), Tone::Red)
                 } else if self.task_installed {
                     (t("● 登录时自动运行", "● Runs at logon"), Tone::Green)
                 } else {
                     (t("登录时不会运行", "Not running at logon"), Tone::Yellow)
                 };
-                if chip(ui, label, tone).on_hover_text(t("点击查看设置", "open Settings")).interact(Sense::click()).clicked() {
+                if clickable_chip(ui, label, tone).on_hover_text(t("点击查看设置", "open Settings")).clicked() {
                     self.tab = Tab::Settings;
                 }
             });
@@ -771,7 +818,8 @@ impl App {
     }
 
     fn banner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if self.task_installed && self.task_problem.is_none() {
+        // Screenshots are often taken from a development build, where "points elsewhere" is expected.
+        if !self.task_known || self.shot.is_some() || (self.task_installed && self.task_problem.is_none()) {
             return;
         }
         let msg = self.task_problem.clone().unwrap_or_else(|| t("LogonLoom 还不会在登录时运行，「启动编排」里的程序开机不会被启动。", "LogonLoom does not run at logon yet, so managed programs will not start.").into());
@@ -807,7 +855,7 @@ impl App {
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
         let mut undo: Option<usize> = None;
         let mut close: Option<usize> = None;
-        egui::Area::new(Id::new("toasts")).anchor(Align2::RIGHT_BOTTOM, vec2(-24.0, -20.0)).order(egui::Order::Foreground).show(ctx, |ui| {
+        let area = egui::Area::new(Id::new("toasts")).anchor(Align2::RIGHT_BOTTOM, vec2(-24.0, -20.0)).order(egui::Order::Foreground).show(ctx, |ui| {
             for (i, toast) in self.toasts.iter().enumerate() {
                 Frame::new()
                     .fill(RAISED)
@@ -832,6 +880,12 @@ impl App {
                 ui.add_space(8.0);
             }
         });
+        // Hovering keeps them up, so "Undo" never vanishes under the pointer.
+        if area.response.contains_pointer() {
+            for t in self.toasts.iter_mut() {
+                t.until = t.until.max(now + 3.0);
+            }
+        }
         if let Some(i) = undo {
             let op = self.toasts.remove(i).undo.unwrap_or_default();
             match on_mta(|| changes::undo(&op)) {
@@ -851,11 +905,22 @@ impl App {
         let mut verify = false;
         let sub = t("注册表 Run、启动文件夹、计划任务、服务和特殊入口，全在这里", "Run keys, Startup folders, tasks, services and special entries");
         let filter = &mut self.filter;
+        let scanning = self.scan_rx.is_some();
         page_header(ui, t("全部自启项", "Autostart entries"), sub, |ui| {
-            if button(ui, t("校验签名", "Verify signatures")).on_hover_text(t("检查每个程序的数字签名，会慢几秒", "checks signatures; a few seconds slower")).clicked() {
-                verify = true;
+            ui.add_enabled_ui(!scanning, |ui| {
+                if button(ui, if scanning { t("正在检查…", "Checking…") } else { t("校验签名", "Verify signatures") }).on_hover_text(t("检查每个程序的数字签名，会慢几秒", "checks signatures; a few seconds slower")).clicked() {
+                    verify = true;
+                }
+            });
+            let r = ui.add(egui::TextEdit::singleline(filter).id(Id::new("search")).hint_text(t("筛选名称、命令、发布者…   Ctrl+F", "Filter name, command…   Ctrl+F")).desired_width(270.0).min_size(vec2(0.0, 30.0)).vertical_align(Align::Center).margin(Margin { left: 30, right: 28, top: 4, bottom: 4 }));
+            ui.painter().text(r.rect.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, I_SEARCH, FontId::new(12.0, icons()), TEXT3);
+            if !filter.is_empty() {
+                let x = Rect::from_center_size(r.rect.right_center() - vec2(15.0, 0.0), vec2(22.0, 22.0));
+                if ui.interact(x, Id::new("search_clear"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    filter.clear();
+                }
+                ui.painter().text(x.center(), Align2::CENTER_CENTER, I_CLOSE, FontId::new(10.0, icons()), TEXT2);
             }
-            ui.add(egui::TextEdit::singleline(filter).hint_text(t("筛选名称、命令、发布者…", "Filter name, command, publisher…")).desired_width(260.0).margin(Margin::symmetric(10, 6)));
         });
         if verify {
             self.start_scan(ctx, true);
@@ -1287,7 +1352,7 @@ impl App {
         }
         if add {
             let it = ManagedItem::new("", Target { kind: TargetKind::Exe, path: String::new(), args: String::new(), work_dir: String::new(), ps_bypass: false, use_pwsh: false });
-            self.editor = Some(Editor { item: it, is_new: true, deps: String::new(), wait_for: String::new(), ready_when: String::new(), errors: vec![] });
+            self.editor = Some(Editor { orig: it.clone(), item: it, is_new: true, deps: String::new(), wait_for: String::new(), ready_when: String::new(), errors: vec![] });
         }
         if launch {
             use std::os::windows::process::CommandExt;
@@ -1303,7 +1368,9 @@ impl App {
         let mut release: Option<String> = None;
         let mut toggle: Option<String> = None;
         let mut moves: Option<(String, i32)> = None;
-        let mut jump = false;
+        let mut jump: Option<String> = None;
+        let mut add_to: Option<Group> = None;
+        let focus = self.focus_item.take();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for g in Group::ALL {
                 let mut items: Vec<&ManagedItem> = self.managed.items.iter().filter(|i| i.group == g).collect();
@@ -1311,13 +1378,27 @@ impl App {
                 let (title, desc) = group_title(g);
                 let gd = self.managed.group_delays.get(&g).copied().unwrap_or(0);
                 let sub = if gd > 0 { tf!("{} · +{} 秒", "{} · +{}s", desc, gd) } else { desc.to_string() };
-                section_title(ui, &tf!("{} · {} 个", "{} · {}", title, items.len()), &sub);
                 if items.is_empty() {
-                    Frame::new().stroke(Stroke::new(1.0, BORDER)).corner_radius(8).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(txt(t("暂无程序", "Nothing here"), 12.0, TEXT3));
-                    });
-                    ui.add_space(18.0);
+                    // One light line, no empty box. Hover offers to add here.
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+                    let hov = ui.rect_contains_pointer(r);
+                    if hov {
+                        ui.painter().rect_filled(r, 6, HOVER);
+                    }
+                    ui.painter().hline(r.x_range(), r.bottom(), Stroke::new(1.0, BORDER));
+                    let tr = ui.painter().text(r.left_center(), Align2::LEFT_CENTER, title, FontId::new(13.0, semibold()), TEXT2);
+                    ui.painter().text(tr.right_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, if gd > 0 { tf!("暂无程序 · 其他程序之后再等 {} 秒", "nothing here · waits {} s more", gd) } else { t("暂无程序", "nothing here").into() }, FontId::new(12.0, FontFamily::Proportional), TEXT3);
+                    if hov {
+                        let b = Rect::from_min_max(egui::pos2(r.right() - 72.0, r.top() + 3.0), r.right_bottom() - vec2(4.0, 3.0));
+                        if ui.put(b, egui::Button::new(txt(t("＋ 添加", "+ Add"), 12.0, TEXT2))).clicked() {
+                            add_to = Some(g);
+                        }
+                    }
+                } else {
+                    section_title(ui, &tf!("{} · {} 个", "{} · {}", title, items.len()), &sub);
+                }
+                if items.is_empty() {
+                    ui.add_space(8.0);
                     continue;
                 }
                 let n = items.len();
@@ -1328,7 +1409,7 @@ impl App {
                             let r = ui.available_rect_before_wrap();
                             ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, BORDER));
                         }
-                        Frame::new().inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
+                        let shown = Frame::new().inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 if switch(ui, it.enabled, true).on_hover_text(t("暂停 / 恢复这一项", "pause / resume")).clicked() {
@@ -1338,8 +1419,8 @@ impl App {
                                 ui.label(sbt(&it.name, 14.0, if it.enabled { TEXT } else { TEXT3 })).on_hover_text(&it.target.path);
                                 if let Some(s) = last.and_then(|r| r.last.get(&it.id)) {
                                     let tone = state_tone(*s);
-                                    if chip(ui, &tf!("上次：{}", "last: {}", s.label()), tone).on_hover_text(t("点击看启动时间线", "open Timeline")).interact(Sense::click()).clicked() {
-                                        jump = true;
+                                    if clickable_chip(ui, &tf!("上次：{}", "last: {}", s.label()), tone).on_hover_text(t("点击看启动时间线", "open Timeline")).clicked() {
+                                        jump = Some(it.id.clone());
                                     }
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1348,7 +1429,7 @@ impl App {
                                     } else {
                                         (t("删除", "Remove"), t("从编排列表里删掉（只影响 LogonLoom）", "remove from the list (LogonLoom only)"))
                                     };
-                                    if ui.button(rl).on_hover_text(tip).clicked() {
+                                    if ui.add(egui::Button::new(txt(rl, 13.0, TEXT2)).frame_when_inactive(false)).on_hover_text(tip).clicked() {
                                         release = Some(it.id.clone());
                                     }
                                     if ui.button(t("编辑", "Edit")).clicked() {
@@ -1376,19 +1457,25 @@ impl App {
                                 }
                                 for c in &it.wait_for {
                                     let s = c.to_string();
-                                    chip(ui, &tf!("先等 {}", "wait {}", short(&s.replace("https://", "").replace("http://", ""), 44)), Tone::Gray).on_hover_text(s);
+                                    chip(ui, &tf!("先等 {}", "wait {}", cond_short(&s)), Tone::Gray).on_hover_text(s);
                                 }
                                 for c in &it.ready_when {
                                     let s = c.to_string();
-                                    chip(ui, &tf!("就绪 {}", "ready {}", short(&s.replace("https://", "").replace("http://", ""), 44)), Tone::Gray).on_hover_text(s);
+                                    chip(ui, &tf!("就绪 {}", "ready {}", cond_short(&s)), Tone::Gray).on_hover_text(s);
                                 }
                                 if it.auto_reclaim {
                                     chip(ui, t("防反弹", "reclaim"), Tone::Gray).on_hover_text(t("程序自己再打开 Windows 自启时，自动关掉", "switches the Windows entry off again if the program re-enables it"));
                                 }
                                 let src = it.origin.as_ref().map(|o| tf!("原自启：{}", "was: {}", o.source)).unwrap_or_else(|| t("自定义", "custom").into());
                                 ui.label(txt(src, 12.0, TEXT3));
+                                if !it.notes.trim().is_empty() {
+                                    ui.label(txt(format!("· {}", it.notes.trim()), 12.0, TEXT3));
+                                }
                             });
                         });
+                        if focus.as_deref() == Some(it.id.as_str()) {
+                            shown.response.scroll_to_me(Some(Align::Center));
+                        }
                     }
                 });
                 ui.add_space(18.0);
@@ -1397,8 +1484,14 @@ impl App {
                 ui.add(egui::Label::new(txt(t("在「全部自启项」里点某一项的 ⋯ →「交给 LogonLoom 启动」，或者点右上角「添加程序」。", "In Autostart entries use ⋯ → Take over, or Add program."), 13.0, TEXT3)).wrap());
             }
         });
-        if jump {
+        if let Some(g) = add_to {
+            let mut it = ManagedItem::new("", Target { kind: TargetKind::Exe, path: String::new(), args: String::new(), work_dir: String::new(), ps_bypass: false, use_pwsh: false });
+            it.group = g;
+            self.editor = Some(Editor { orig: it.clone(), item: it, is_new: true, deps: String::new(), wait_for: String::new(), ready_when: String::new(), errors: vec![] });
+        }
+        if let Some(id) = jump {
             self.tab = Tab::Timeline;
+            self.tl_sel = Some(id);
             self.run_idx = 0;
         }
         if let Some(id) = toggle {
@@ -1435,7 +1528,7 @@ impl App {
         if let Some(id) = edit {
             if let Some(it) = self.managed.items.iter().find(|i| i.id == id).cloned() {
                 let deps = it.depends_on.iter().map(|d| self.managed.resolve(d).map(|x| x.name.clone()).unwrap_or(d.clone())).collect::<Vec<_>>().join(", ");
-                self.editor = Some(Editor { wait_for: Condition::to_lines(&it.wait_for), ready_when: Condition::to_lines(&it.ready_when), deps, item: it, is_new: false, errors: vec![] });
+                self.editor = Some(Editor { wait_for: Condition::to_lines(&it.wait_for), ready_when: Condition::to_lines(&it.ready_when), deps, orig: it.clone(), item: it, is_new: false, errors: vec![] });
             }
         }
         if let Some(id) = release {
@@ -1618,6 +1711,7 @@ impl App {
                 let edited = ed.item.clone();
                 let deps_text = ed.deps.clone();
                 let is_new = ed.is_new;
+                let orig = ed.orig.clone();
                 let r = ManagedConfig::update(|m| {
                     let deps: Vec<String> = deps_text.split([',', '，', '、']).map(str::trim).filter(|s| !s.is_empty()).map(|d| m.resolve(d).map(|x| x.id.clone()).unwrap_or(d.to_string())).collect();
                     let mut item = edited.clone();
@@ -1630,6 +1724,16 @@ impl App {
                             // Fields the editor does not show are kept from disk.
                             item.origin = x.origin.clone();
                             item.pending = x.pending;
+                            if item.auto_reclaim == orig.auto_reclaim {
+                                item.auto_reclaim = x.auto_reclaim;
+                            }
+                            if item.enabled == orig.enabled {
+                                item.enabled = x.enabled;
+                            }
+                            if item.group == orig.group {
+                                item.group = x.group;
+                                item.order = x.order;
+                            }
                             *x = item;
                         }
                         None if is_new => {
@@ -1703,6 +1807,16 @@ fn nice_step(max: f64) -> f64 {
     1200.0
 }
 
+/// A condition for a chip: scheme and proxy dropped (the tooltip has the full text).
+fn cond_short(s: &str) -> String {
+    let v: Vec<String> = s
+        .split_whitespace()
+        .filter(|w| !w.starts_with("proxy="))
+        .map(|w| w.strip_prefix("expect=").map(|x| format!("→ {x}")).unwrap_or_else(|| w.replace("https://", "").replace("http://", "").replace("www.", "")))
+        .collect();
+    short(&v.join(" "), 60)
+}
+
 fn fmt_secs(s: f64) -> String {
     if s < 10.0 { format!("{s:.2} s") } else if s < 120.0 { format!("{s:.1} s") } else { format!("{:.0} s", s) }
 }
@@ -1748,9 +1862,10 @@ impl App {
         let r = &self.runs[self.run_idx];
         let ls = lanes(r);
         let ok = ls.iter().filter(|l| !l.was_running && matches!(l.last, ItemState::Ready | ItemState::Started)).count();
-        let skip = ls.iter().filter(|l| !l.last.is_bad() && (l.was_running || matches!(l.last, ItemState::Disabled | ItemState::Cancelled))).count();
+        let running = ls.iter().filter(|l| l.was_running && matches!(l.last, ItemState::AlreadyRunning | ItemState::Ready)).count();
+        let off = ls.iter().filter(|l| matches!(l.last, ItemState::Disabled | ItemState::Cancelled)).count();
         let bad = ls.iter().filter(|l| l.last.is_bad()).count();
-        let pending = ls.len() - ok - skip - bad;
+        let pending = ls.len().saturating_sub(ok + running + off + bad);
         let total = match (r.base_at, r.finished_at) {
             (Some(b), Some(f)) => (f - b).num_milliseconds() as f64 / 1000.0,
             _ => ls.iter().map(|l| l.end).fold(0.0, f64::max),
@@ -1758,15 +1873,16 @@ impl App {
 
         ui.columns(4, |c| {
             let (v, col) = if bad > 0 { (tf!("{} 项出问题", "{} failed", bad), DANGER) } else if pending > 0 { (t("还在进行", "in progress").to_string(), WARNING) } else { (t("全部正常", "all good").to_string(), SUCCESS) };
-            kpi(&mut c[0], t("结果", "Result"), &v, col, "");
+            let rs = if bad > 0 { t("点下面标红的行看原因", "click a red row below").to_string() } else if pending > 0 { String::new() } else { tf!("共 {} 个程序", "{} programs", ls.len()) };
+            kpi(&mut c[0], t("结果", "Result"), &v, col, &rs);
             kpi(&mut c[1], t("总耗时", "Total"), &fmt_secs(total), TEXT, t("到最后一项就绪或放弃", "until the last item settled"));
-            kpi(&mut c[2], t("程序", "Programs"), &tf!("{} 启动 · {} 已在运行", "{} started · {} already running", ok, skip), TEXT, &if bad > 0 { tf!("{} 失败", "{} failed", bad) } else { String::new() });
+            kpi(&mut c[2], t("程序", "Programs"), &tf!("{} 启动 · {} 已在运行", "{} started · {} already running", ok, running), TEXT, &[(bad, t("失败", "failed")), (off, t("暂停或取消", "paused or cancelled"))].iter().filter(|x| x.0 > 0).map(|x| format!("{} {}", x.0, x.1)).collect::<Vec<_>>().join(" · "));
             let (tv, ts) = match (r.base_kind.as_str(), r.base_at, r.manager_started_at) {
                 ("logon", Some(b), Some(m)) => (fmt_secs((m - b).num_milliseconds() as f64 / 1000.0), tf!("{} 登录", "logon at {}", b.format("%H:%M:%S"))),
                 (_, Some(b), _) => (t("手动", "manual").to_string(), b.format("%m-%d %H:%M:%S").to_string()),
                 _ => ("—".into(), String::new()),
             };
-            kpi(&mut c[3], t("登录 → LogonLoom 接手", "Logon → LogonLoom"), &tv, TEXT, &ts);
+            kpi(&mut c[3], if r.base_kind == "logon" { t("登录 → LogonLoom 接手", "Logon → LogonLoom") } else { t("触发方式", "Trigger") }, &tv, TEXT, &ts);
         });
         ui.add_space(14.0);
 
@@ -1778,7 +1894,7 @@ impl App {
         card().inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let w = ui.available_width();
-            let (name_w, res_w) = (170.0, 190.0);
+            let (name_w, res_w) = (170.0, 196.0);
             let (ax, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
             let x0 = ax.left() + name_w;
             let bw = (w - name_w - res_w).max(80.0);
@@ -1793,6 +1909,7 @@ impl App {
             let top = ui.cursor().top();
             // Grid first, so bars and markers sit on top of it.
             let bottom = top + 38.0 * ls.len() as f32;
+            p.vline(x0, top..=bottom, Stroke::new(1.0, BORDER_STRONG));
             let mut tk = step;
             while tk <= axis + 1e-9 {
                 p.vline(xof(tk), top..=bottom, Stroke::new(1.0, pal::c(0x1E232C)));
@@ -1822,11 +1939,14 @@ impl App {
                     p.rect_filled(r, 3, col.gamma_multiply(0.85));
                 }
                 p.circle_filled(egui::pos2(xof(l.end), cy), 5.0, state_tone(l.last).solid());
-                let label = l.last.label();
-                let cw = chip_width(ui, label);
-                let cr = paint_chip(&p, egui::pos2(rect.right() - res_w + 14.0, cy), label, state_tone(l.last));
-                let _ = cw;
-                p.text(cr.right_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, fmt_secs(l.end), FontId::new(12.0, FontFamily::Monospace), TEXT2);
+                paint_chip(&p, egui::pos2(rect.right() - res_w + 14.0, cy), l.last.label(), state_tone(l.last));
+                p.text(rect.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, fmt_secs(l.end), FontId::new(12.0, FontFamily::Monospace), TEXT2);
+                let resp = resp.on_hover_ui(|ui| {
+                    ui.label(sbt(&l.name, 13.0, TEXT));
+                    for (a, b, s) in l.segs.iter().filter(|x| x.1 > x.0) {
+                        ui.label(RichText::new(format!("{a:.2}–{b:.2}s  {}  ({:.2}s)", s.label(), b - a)).color(TEXT2));
+                    }
+                });
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     sel = if is_sel { None } else { Some(l.id.clone()) };
                 }
@@ -1842,13 +1962,23 @@ impl App {
             });
         });
         self.tl_sel = sel.clone();
+        let mut copied = false;
         ui.add_space(14.0);
 
         let title = match sel.as_ref().and_then(|id| ls.iter().find(|l| &l.id == id)) {
             Some(l) => tf!("事件 · {}", "Events · {}", l.name),
             None => t("全部事件", "All events").to_string(),
         };
-        section_title(ui, &title, if sel.is_some() { t("再点一次上面的行可看全部", "click the row again to show all") } else { t("点上面某一行只看它", "click a row above to filter") });
+        ui.horizontal(|ui| {
+            section_title(ui, &title, if sel.is_some() { t("再点一次上面的行可看全部", "click the row again to show all") } else { t("点上面某一行只看它", "click a row above to filter") });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button(t("复制日志", "Copy log")).clicked() {
+                    let log: Vec<String> = r.events.iter().filter(|e| sel.as_ref().is_none_or(|s| s == &e.item_id)).map(|e| format!("+{:.2}s  {}  {}  {}", e.offset, e.item_name, e.state.label(), e.detail)).collect();
+                    ui.ctx().copy_text(log.join("\n"));
+                    copied = true;
+                }
+            });
+        });
         card().inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
@@ -1864,16 +1994,25 @@ impl App {
                                 ui.add(egui::Label::new(txt(&e.item_name, 13.0, TEXT)).truncate());
                             });
                         }
-                        chip(ui, e.state.label(), state_tone(e.state));
+                        // Fixed width, so the details line up.
+                        ui.allocate_ui_with_layout(vec2(116.0, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                            ui.set_min_width(116.0);
+                            chip(ui, e.state.label(), state_tone(e.state));
+                        });
                         let d = format!("{}{}", e.detail, e.pid.map(|p| format!("  (pid {p})")).unwrap_or_default());
                         ui.add(egui::Label::new(RichText::new(&d).monospace().color(if e.state.is_bad() { pal::c(0xFCA5A5) } else { TEXT2 })).wrap().selectable(true));
                         if e.state.is_bad() && icon_button(ui, I_COPY, t("复制", "Copy")).clicked() {
                             ui.ctx().copy_text(d.clone());
+                            copied = true;
                         }
                     });
                 }
             });
         });
+        if copied {
+            let ctx = ui.ctx().clone();
+            self.toast(&ctx, t("已复制", "Copied"), Tone::Green, None);
+        }
     }
 }
 
@@ -1882,18 +2021,31 @@ impl App {
 impl App {
     fn history_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut only = self.hist_undoable;
+        let undoable = |r: &changes::Record| r.status == Status::Completed && matches!(r.action, Action::Disable | Action::Enable | Action::AutoReclaim);
+        let n_undo = self.history.iter().filter(|r| undoable(r)).count();
         page_header(ui, t("修改记录", "History"), t("每次改动先记下来再动手；能撤销的都可以撤销", "every change is journaled first; most can be undone"), |ui| {
-            if pill(ui, t("只看可撤销", "Undoable only"), only).clicked() {
-                only = !only;
+            if pill(ui, &tf!("可撤销  {}", "Undoable  {}", n_undo), only).clicked() {
+                only = true;
+            }
+            if pill(ui, &tf!("全部  {}", "All  {}", self.history.len()), !only).clicked() {
+                only = false;
             }
         });
         self.hist_undoable = only;
-        let undoable = |r: &changes::Record| r.status == Status::Completed && matches!(r.action, Action::Disable | Action::Enable | Action::AutoReclaim);
         let list: Vec<&changes::Record> = self.history.iter().filter(|r| !only || undoable(r)).collect();
         if list.is_empty() {
+            let filtered = !self.history.is_empty();
             card().inner_margin(Margin::same(28)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical_centered(|ui| {
+                    if filtered {
+                        ui.label(sbt(t("当前没有可撤销的记录", "Nothing to undo"), 15.0, TEXT));
+                        ui.add_space(8.0);
+                        if button(ui, t("显示全部", "Show all")).clicked() {
+                            self.hist_undoable = false;
+                        }
+                        return;
+                    }
                     ui.label(sbt(t("还没有修改", "No changes yet"), 15.0, TEXT));
                     ui.label(txt(t("在「全部自启项」里开关某一项，或把它交给 LogonLoom，记录会出现在这里。", "Switching an entry or taking one over shows up here."), 13.0, TEXT3));
                 });
@@ -1901,14 +2053,17 @@ impl App {
             return;
         }
         let mut undo: Option<String> = None;
-        let widths = [110.0, 0.0, 86.0, 210.0, 76.0, 70.0];
+        let mut open = self.hist_open.clone();
+        let mut copied = false;
+        let widths = [130.0, 0.0, 86.0, 250.0, 76.0, 70.0];
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             header_row(ui, &widths, &[t("时间", "Time"), t("项目", "Entry"), t("操作", "Action"), t("变化", "Change"), t("结果", "Result"), ""]);
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for r in list {
-                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
+                    let is_open = open.as_deref() == Some(r.op_id.as_str());
                     if ui.rect_contains_pointer(rect) {
                         ui.painter().rect_filled(rect, 0, HOVER);
                     }
@@ -1916,10 +2071,12 @@ impl App {
                     let faded = r.status == Status::Undone;
                     let c = split(rect, &widths);
                     cell(ui, c[0], |ui| {
+                        ui.label(ico(if is_open { I_CHEV_D } else { I_CHEV_R }, 9.0, TEXT3));
                         ui.label(RichText::new(r.at.format("%m-%d %H:%M").to_string()).monospace().color(TEXT3));
                     });
                     cell(ui, c[1], |ui| {
                         ui.add(egui::Label::new(txt(&r.entry_name, 13.0, if faded { TEXT3 } else { TEXT })).truncate());
+                        ui.add(egui::Label::new(txt(format!("· {}", r.source), 11.0, TEXT3)).truncate());
                     });
                     cell(ui, c[2], |ui| {
                         let (s, tone) = match r.action {
@@ -1958,16 +2115,33 @@ impl App {
                             undo = Some(r.op_id.clone());
                         }
                     });
-                    resp.on_hover_ui(|ui| {
-                        ui.label(txt(&r.source, 12.0, TEXT2));
-                        ui.label(RichText::new(format!("{}\n→ {}", r.before.describe(), r.after.describe())).monospace().color(TEXT2));
-                        if !r.error.is_empty() {
-                            ui.label(txt(&r.error, 12.0, DANGER));
-                        }
-                    });
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        open = if is_open { None } else { Some(r.op_id.clone()) };
+                    }
+                    if is_open {
+                        Frame::new().fill(BG).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            let d = format!("{}\n{}\n→ {}", r.entry_id, r.before.describe(), r.after.describe());
+                            ui.add(egui::Label::new(RichText::new(&d).monospace().color(TEXT2)).wrap().selectable(true));
+                            for (s, c) in [(&r.note, TEXT3), (&r.error, DANGER)] {
+                                if !s.is_empty() {
+                                    ui.add(egui::Label::new(txt(s, 12.0, c)).wrap().selectable(true));
+                                }
+                            }
+                            if ui.small_button(t("复制细节", "Copy details")).clicked() {
+                                ui.ctx().copy_text(d);
+                                copied = true;
+                            }
+                        });
+                    }
                 }
             });
         });
+        self.hist_open = open;
+        if copied {
+            self.toast(ctx, t("已复制", "Copied"), Tone::Green, None);
+        }
         if let Some(op) = undo {
             match on_mta(|| changes::undo(&op)) {
                 Ok(s) => self.after_change(ctx, s, Tone::Green, None),
@@ -2002,7 +2176,7 @@ fn divider(ui: &mut egui::Ui) {
 
 impl App {
     fn settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        page_header(ui, t("设置", "Settings"), "", |_| {});
+        page_header(ui, t("设置", "Settings"), t("登录任务、通知、语言和本地数据", "Logon task, notifications, language and local data"), |_| {});
         let mut task_toggle: Option<bool> = None;
         let mut repair = false;
         let mut lang_changed = false;
@@ -2013,7 +2187,7 @@ impl App {
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 setting_row(ui, t("登录时启动 LogonLoom", "Start LogonLoom at logon"), t("创建普通权限、没有延迟的登录计划任务 \\LogonLoom，用来执行启动编排", "a normal-privilege logon task \\LogonLoom with no delay runs the orchestration"), |ui| {
-                    if switch(ui, self.task_installed, true).clicked() {
+                    if switch(ui, self.task_installed, self.task_known).clicked() {
                         task_toggle = Some(!self.task_installed);
                     }
                 });
@@ -2037,10 +2211,12 @@ impl App {
             section_title(ui, t("界面", "Interface"), "");
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                setting_row(ui, "English UI", t("界面改用英文", "use English"), |ui| {
-                    if switch(ui, self.cfg.english, true).clicked() {
-                        self.cfg.english = !self.cfg.english;
-                        lang_changed = true;
+                setting_row(ui, "界面语言 / Language", t("立即生效", "Applies immediately"), |ui| {
+                    for (en, name) in [(true, "English"), (false, "简体中文")] {
+                        if pill(ui, name, self.cfg.english == en).clicked() && self.cfg.english != en {
+                            self.cfg.english = en;
+                            lang_changed = true;
+                        }
                     }
                 });
             });
@@ -2058,7 +2234,16 @@ impl App {
                     }
                 });
                 divider(ui);
-                setting_row(ui, t("程序位置", "Program"), &paths::exe().display().to_string(), |_| {});
+                let exe = paths::exe().display().to_string();
+                setting_row(ui, t("程序位置", "Program"), &exe, |ui| {
+                    if ui.button(t("打开", "Open")).clicked() {
+                        use std::os::windows::process::CommandExt;
+                        let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{exe}\"")).spawn();
+                    }
+                    if icon_button(ui, I_COPY, t("复制路径", "Copy path")).clicked() {
+                        ui.ctx().copy_text(exe.clone());
+                    }
+                });
             });
             ui.add_space(18.0);
             section_title(ui, t("关于", "About"), "");

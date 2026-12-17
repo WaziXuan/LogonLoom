@@ -204,6 +204,11 @@ pub fn set_enabled(path: &str, enabled: bool) -> windows::core::Result<()> {
     unsafe { get(path)?.SetEnabled(vbool(enabled)) }
 }
 
+/// Is an instance running now? Err = could not tell.
+pub fn is_running(path: &str) -> Result<bool, String> {
+    unsafe { get(path).and_then(|t| t.State()).map(|s| s == TASK_STATE_RUNNING).map_err(|e| e.to_string()) }
+}
+
 /// Run a task only when that cannot stop or duplicate a running instance:
 /// refuses "stop the existing instance" tasks, and skips when an instance already runs.
 pub fn run_safely(path: &str) -> Result<(), String> {
@@ -213,7 +218,7 @@ pub fn run_safely(path: &str) -> Result<(), String> {
         if policy == TASK_INSTANCES_STOP_EXISTING {
             return Err(crate::core::t("这个计划任务设置成「先停止正在运行的实例」，可能会把程序关掉重开，LogonLoom 不运行它。请把任务的「如果此任务已经运行」改成「请勿启动新实例」。", "This task stops its running instance before starting again; LogonLoom will not run it. Set it to 'Do not start a new instance'.").into());
         }
-        if task.State().map(|s| s == TASK_STATE_RUNNING).unwrap_or(false) {
+        if task.State().map_err(|e| e.to_string())? == TASK_STATE_RUNNING {
             return Err(crate::core::t("这个计划任务已经在运行", "the task is already running").into());
         }
         task.Run(&VARIANT::default()).map_err(|e| e.to_string())?;

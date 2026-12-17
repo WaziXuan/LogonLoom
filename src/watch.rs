@@ -65,7 +65,7 @@ static RECENT: Mutex<Option<HashMap<String, Vec<Instant>>>> = Mutex::new(None);
 pub fn reclaim(scan: &ScanResult, cfg: &mut ManagedConfig) -> Vec<String> {
     let mut notes = vec![];
     let mut dirty = false;
-    let ids: Vec<String> = cfg.items.iter().filter(|i| i.auto_reclaim && i.origin.is_some() && !i.pending).map(|i| i.id.clone()).collect();
+    let ids: Vec<String> = cfg.items.iter().filter(|i| i.auto_reclaim && i.enabled && i.origin.is_some() && !i.pending).map(|i| i.id.clone()).collect();
     let mut paused: Vec<String> = vec![];
     for id in ids {
         let it = cfg.items.iter().find(|i| i.id == id).unwrap().clone();
@@ -80,6 +80,13 @@ pub fn reclaim(scan: &ScanResult, cfg: &mut ManagedConfig) -> Vec<String> {
             if p.exe.map(|x| x.to_lowercase()) != Some(core::expand_env(&it.target.path).to_lowercase()) {
                 continue;
             }
+        }
+        // The scan may be old: under the take-over lock, check that it is still ours to switch off.
+        // (A paused or released item must keep its Windows entry, or nobody would start it.)
+        let Ok(_op) = crate::takeover::op_lock() else { continue };
+        let ours = ManagedConfig::try_load().is_ok_and(|c| c.items.iter().any(|i| i.id == id && i.auto_reclaim && i.enabled && !i.pending));
+        if !ours || !changes::capture(e).is_ok_and(|s| s.is_enabled()) {
+            continue;
         }
         let mut g = RECENT.lock().unwrap();
         let list = g.get_or_insert_with(HashMap::new).entry(id.clone()).or_default();

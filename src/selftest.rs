@@ -236,6 +236,33 @@ fn system(t: &mut T, tmp: &Path) {
     }
     t.check("generic host never counts as running", matches!(l.find_running(&ManagedItem::new("x", Target { kind: TargetKind::Exe, path: r"C:\Windows\System32\cmd.exe".into(), args: String::new(), work_dir: String::new(), ps_bypass: false, use_pwsh: false })), Ok(None)), "");
 
+    // Two runs at once (as a logon run and a click on "launch now") start a program only once.
+    // Uses a harmless copy of this exe that just sleeps.
+    let dummy = tmp.join("ll-selftest-sleeper.exe");
+    std::fs::copy(std::env::current_exe().unwrap(), &dummy).unwrap();
+    let dpath = dummy.to_string_lossy().to_string();
+    let mut a = ManagedItem::new("sleeper", Target { kind: TargetKind::Exe, path: dpath.clone(), args: "--sleep 4".into(), work_dir: String::new(), ps_bypass: false, use_pwsh: false });
+    let mut b = a.clone();
+    a.id = "a".into();
+    b.id = "b".into();
+    b.running_match = "LL-selftest-sleeper.exe".into();
+    let hs: Vec<_> = [a, b]
+        .into_iter()
+        .map(|it| {
+            std::thread::spawn(move || {
+                let mut cfg = ManagedConfig::default();
+                cfg.items = vec![it];
+                let mut co = Coordinator::new(cfg, Arc::new(SilentLauncher), Arc::new(NetChecker), chrono::Local::now(), "manual", "selftest");
+                co.recheck_config = false;
+                Arc::new(co).run(None).last.into_values().next()
+            })
+        })
+        .collect();
+    let mut states: Vec<_> = hs.into_iter().filter_map(|h| h.join().ok().flatten()).map(|s| format!("{s:?}")).collect();
+    states.sort();
+    let n = core::procs::in_session().iter().filter(|p| p.name.eq_ignore_ascii_case("ll-selftest-sleeper.exe")).count();
+    t.check("two simultaneous runs start a program once", n == 1 && states == ["AlreadyRunning", "Started"], (n, &states));
+
     // 2. TCP condition against a local listener.
     let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = lst.local_addr().unwrap().port();
@@ -301,6 +328,25 @@ fn system(t: &mut T, tmp: &Path) {
         } else {
             t.check("take over disabled entry", false, "failed");
         }
+        // Crash recovery: leave an item half done in each direction and see who ends up starting it.
+        // (direction, entry originally on, entry now on) -> still managed?
+        for (releasing, was_on, now_on, keep) in [(false, true, false, true), (false, true, true, false), (true, true, false, true), (true, true, true, false), (true, false, false, false)] {
+            let _ = ManagedConfig::default().save();
+            let _ = approved::write(&aref, Some(&approved::compose(was_on)));
+            let e = find().unwrap();
+            let r = takeover::take_inner(&e, Group::High, 0, &|_| Ok(()), false);
+            let _ = approved::write(&aref, Some(&approved::compose(now_on)));
+            let _ = ManagedConfig::update(|c| {
+                c.items[0].pending = true;
+                c.items[0].releasing = releasing;
+                Ok(())
+            });
+            takeover::recover();
+            let items = ManagedConfig::load().items;
+            let ok = r.is_ok() && if keep { items.len() == 1 && !items[0].pending && !items[0].releasing } else { items.is_empty() };
+            t.check(&format!("recovery: releasing={releasing} was_on={was_on} now_on={now_on} → {}", if keep { "kept" } else { "removed" }), ok, items.len());
+        }
+        let _ = ManagedConfig::default().save();
     }
     let _ = run.delete_value(name);
     let _ = approved::write(&aref, None);

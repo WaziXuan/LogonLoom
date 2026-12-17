@@ -57,12 +57,6 @@ pub fn spawn_ui() {
     }
 }
 
-/// Event a second `--autostart` instance sets to make the running tray do the logon run.
-fn autostart_event() -> Option<windows::Win32::Foundation::HANDLE> {
-    use windows::Win32::System::Threading::CreateEventW;
-    let name = core::wide("Local\\LogonLoom.AutostartRequest");
-    unsafe { CreateEventW(None, false, false, PCWSTR(name.as_ptr())).ok() }
-}
 
 pub fn run(autostart: bool) -> i32 {
     let started = Instant::now();
@@ -81,17 +75,10 @@ pub fn run(autostart: bool) -> i32 {
         };
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if autostart {
-                // A tray the user opened earlier must still do this logon's run.
-                match autostart_event() {
-                    Some(ev) => {
-                        let _ = windows::Win32::System::Threading::SetEvent(ev);
-                        core::log("autostart: handed to the running tray");
-                    }
-                    None => {
-                        core::log("autostart: cannot signal the running tray, running here");
-                        autostart_run();
-                    }
-                }
+                // A tray opened earlier does not replace the logon run: do it here, then leave.
+                // (Handing it over could get lost while that tray is still starting.)
+                core::log("autostart: a tray already runs; doing the logon run here");
+                autostart_run();
             } else {
                 spawn_ui();
             }
@@ -117,17 +104,7 @@ pub fn run(autostart: bool) -> i32 {
     if autostart {
         std::thread::spawn(autostart_run);
     }
-    if let Some(ev) = autostart_event() {
-        let ev = ev.0 as isize;
-        std::thread::spawn(move || loop {
-            use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
-            let r = unsafe { WaitForSingleObject(windows::Win32::Foundation::HANDLE(ev as *mut _), INFINITE) };
-            if r != windows::Win32::Foundation::WAIT_OBJECT_0 {
-                break;
-            }
-            autostart_run();
-        });
-    }
+
     std::thread::spawn(monitor);
     core::log(format!("tray ready in {} ms", started.elapsed().as_millis()));
     if !autostart && std::env::args().len() <= 1 {
@@ -154,16 +131,18 @@ pub fn run(autostart: bool) -> i32 {
 
 fn autostart_run() {
     tasks_com();
-    // One logon run at a time in this session (the event and a retried task can both arrive).
+    // One logon run at a time in this session.
     let Ok(_running) = core::NamedLock::acquire("AutostartRun", Duration::from_millis(0)) else {
         core::log("autostart: a logon run is already in progress");
         return;
     };
     let marker = orchestrate::autostart_marker();
-    if marker.exists() {
+    if marker.as_ref().is_some_and(|m| m.exists()) {
         core::log("autostart: already completed in this logon session, skipping");
         return;
     }
+    // Every logon run settles interrupted take-overs first, whichever way it was started.
+    crate::takeover::recover();
     let cfg = match ManagedConfig::try_load() {
         Ok(c) => c,
         Err(e) => {
@@ -172,6 +151,7 @@ fn autostart_run() {
             return;
         }
     };
+    let unsettled = cfg.items.iter().any(|i| i.pending);
     if !cfg.items.is_empty() {
         let base = core::session::logon_time().unwrap_or_else(chrono::Local::now);
         let co = Arc::new(Coordinator::new(cfg, Arc::new(SilentLauncher), Arc::new(NetChecker), base, "logon", "autostart"));
@@ -181,8 +161,11 @@ fn autostart_run() {
     }
     // Written only after the run: a crash part-way lets a retried task run again,
     // and anything already started is then simply skipped as running.
-    if let Err(e) = std::fs::write(&marker, chrono::Local::now().to_rfc3339()) {
-        core::log(format!("autostart: cannot write marker {}: {e}", marker.display()));
+    // Not written while a take-over is unsettled, so the next request tries again.
+    if let Some(marker) = marker.filter(|_| !unsettled) {
+        if let Err(e) = std::fs::write(&marker, chrono::Local::now().to_rfc3339()) {
+            core::log(format!("autostart: cannot write marker {}: {e}", marker.display()));
+        }
     }
 }
 
@@ -191,7 +174,7 @@ pub fn report_run(s: &orchestrate::RunSummary) {
     if !bad.is_empty() {
         notify(t("有启动项没有成功", "Some items did not start"), &bad.join("\n"));
     }
-    let done = s.events.iter().filter(|e| matches!(e.state, orchestrate::ItemState::Started | orchestrate::ItemState::Ready | orchestrate::ItemState::AlreadyRunning)).count();
+    let done = s.last.values().filter(|x| matches!(x, orchestrate::ItemState::Started | orchestrate::ItemState::Ready | orchestrate::ItemState::AlreadyRunning)).count();
     set_tip(format!("LogonLoom — {}", crate::tf!("本次启动 {} 项，失败 {} 项", "{} started, {} failed", done, bad.len())));
 }
 
@@ -248,7 +231,8 @@ fn create_window() -> windows::core::Result<()> {
         let class = core::wide("LogonLoomTray");
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst.into(), lpszClassName: PCWSTR(class.as_ptr()), ..Default::default() };
         RegisterClassW(&wc);
-        let title = core::wide("LogonLoom");
+        // Not "LogonLoom": the window process looks its own window up by that title.
+        let title = core::wide("LogonLoom tray");
         let h = CreateWindowExW(WINDOW_EX_STYLE(0), PCWSTR(class.as_ptr()), PCWSTR(title.as_ptr()), WINDOW_STYLE(0), 0, 0, 0, 0, None, None, Some(hinst.into()), None)?;
         HWND_RAW.store(h.0 as isize, Ordering::SeqCst);
         let tc = core::wide("TaskbarCreated");
@@ -261,11 +245,11 @@ fn create_window() -> windows::core::Result<()> {
 
 fn icon() -> HICON {
     unsafe {
-        // Resource 1 if the exe has one, else the stock application icon.
-        let hinst = GetModuleHandleW(None).ok();
-        if let Some(h) = hinst {
-            if let Ok(i) = LoadIconW(Some(h.into()), PCWSTR(1 as _)) {
-                return i;
+        // Our icon at the exact tray size (a scaled 32 px one looks blurry), else the stock icon.
+        if let Ok(h) = GetModuleHandleW(None) {
+            let (w, hh) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+            if let Ok(i) = LoadImageW(Some(h.into()), PCWSTR(1 as _), IMAGE_ICON, w, hh, LR_DEFAULTCOLOR) {
+                return HICON(i.0);
             }
         }
         LoadIconW(None, IDI_APPLICATION).unwrap_or_default()

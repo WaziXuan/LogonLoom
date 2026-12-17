@@ -1,7 +1,7 @@
-# Quick health check: launch managed items now, show the logon task and the tray process.
+# Read-only health check (starts nothing): managed programs, readiness, the logon task and the tray process.
 $exe = Join-Path $env:LOCALAPPDATA 'Programs\LogonLoom\logonloom.exe'
 $out = Join-Path $env:TEMP 'logonloom-launch.txt'
-Start-Process -Wait -NoNewWindow -FilePath $exe -ArgumentList '--launch-managed' -RedirectStandardOutput $out
+Start-Process -Wait -NoNewWindow -FilePath $exe -ArgumentList '--check' -RedirectStandardOutput $out
 Get-Content $out -Encoding UTF8
 $t = Get-ScheduledTask -TaskName LogonLoom
 "task: state=$($t.State) action=$($t.Actions[0].Execute) $($t.Actions[0].Arguments) runlevel=$($t.Principal.RunLevel) priority=$($t.Settings.Priority) trigger=$($t.Triggers[0].CimClass.CimClassName) delay=$($t.Triggers[0].Delay)"

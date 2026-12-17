@@ -3,6 +3,7 @@
 
 pub mod changes;
 pub mod core;
+pub mod icon;
 pub mod inventory;
 pub mod orchestrate;
 pub mod selftest;
@@ -25,6 +26,7 @@ fn usage() -> &'static str {
   logonloom                 托盘（已在运行则打开管理窗口） / tray
   logonloom --autostart     登录任务用：按编排启动后留在托盘 / used by the logon task
   logonloom --launch-managed [名字...]  立即按编排启动 / launch managed items now
+  logonloom --check         只读检查：程序是否在运行、是否就绪、登录任务（不启动任何东西） / read-only health check
   logonloom --ui            只打开管理窗口 / open the window only
   logonloom --scan [--json] [--verify]  列出所有自启项 / list autostart entries
   logonloom --install-task | --uninstall-task [--force]
@@ -70,6 +72,19 @@ fn main() {
                 }
             }
         }
+        "--check" => {
+            core::attach_console();
+            cli_check()
+        }
+        "--sleep" => {
+            // Harmless long-running stand-in used by the self-test.
+            std::thread::sleep(std::time::Duration::from_secs(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(5)));
+            0
+        }
+        "--make-icon" => {
+            core::attach_console();
+            report(icon::write_ico(std::path::Path::new(args.get(1).map(String::as_str).unwrap_or("assets/logonloom.ico"))).map_err(|e| e.to_string()))
+        }
         "--take" => {
             core::attach_console();
             report(cli_take(&args[1..]))
@@ -87,6 +102,51 @@ fn main() {
         _ => tray::run(first == "--autostart"),
     };
     std::process::exit(code);
+}
+
+/// Read-only: nothing is launched or changed.
+fn cli_check() -> i32 {
+    use orchestrate::{Checker, Launcher};
+    let mut bad = false;
+    match orchestrate::ManagedConfig::try_load() {
+        Err(e) => {
+            println!("config: {e}");
+            bad = true;
+        }
+        Ok(m) => {
+            for it in &m.items {
+                let run = match orchestrate::SilentLauncher.find_running(it) {
+                    Ok(Some((pid, path))) => format!("running pid {pid}  {path}"),
+                    Ok(None) => "not running".into(),
+                    Err(e) => format!("unknown: {e}"),
+                };
+                let win = match it.origin.as_ref().map(|o| changes::read_like(&o.original)) {
+                    None => "custom item".into(),
+                    Some(Ok(s)) if s.is_enabled() => {
+                        bad |= it.enabled;
+                        "Windows entry ON (would start twice)".into()
+                    }
+                    Some(Ok(_)) => "Windows entry off".to_string(),
+                    Some(Err(e)) => format!("Windows entry unreadable: {e}"),
+                };
+                bad |= it.pending;
+                println!("{}  enabled={} pending={}  {run}  |  {win}", it.name, it.enabled, it.pending);
+                for c in &it.ready_when {
+                    let (ok, d) = orchestrate::NetChecker.check(c, std::time::Duration::from_secs(8));
+                    bad |= !ok;
+                    println!("  {} {c}  {d}", if ok { "ok  " } else { "FAIL" });
+                }
+            }
+        }
+    }
+    match takeover::self_task_problem() {
+        None => println!("logon task: ok"),
+        Some(p) => {
+            println!("logon task: {p}");
+            bad = true;
+        }
+    }
+    if bad { 2 } else { 0 }
 }
 
 fn report(r: Result<(), String>) -> i32 {
