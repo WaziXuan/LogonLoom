@@ -1,0 +1,324 @@
+//! Task Scheduler 2.0 through COM: list, read, enable/disable, run, register our own logon task.
+
+use chrono::{DateTime, Local, NaiveDate, TimeZone};
+use windows::Win32::Foundation::{VARIANT_BOOL, VARIANT_FALSE, VARIANT_TRUE};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows::Win32::System::TaskScheduler::*;
+use windows::Win32::System::Variant::VARIANT;
+use windows::core::{Interface, BSTR};
+
+pub const TRIGGER_BOOT: i32 = 8;
+pub const TRIGGER_LOGON: i32 = 9;
+
+pub fn com_init() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+}
+
+fn vbool(b: bool) -> VARIANT_BOOL {
+    if b { VARIANT_TRUE } else { VARIANT_FALSE }
+}
+
+pub fn connect() -> windows::core::Result<ITaskService> {
+    com_init();
+    unsafe {
+        let svc: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+        let e = VARIANT::default();
+        svc.Connect(&e, &e, &e, &e)?;
+        Ok(svc)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExecAction {
+    pub path: String,
+    pub args: String,
+    pub work_dir: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TaskInfo {
+    pub path: String,
+    pub name: String,
+    pub enabled: bool,
+    pub state: i32,
+    pub last_run: Option<DateTime<Local>>,
+    pub last_result: i32,
+    pub next_run: Option<DateTime<Local>>,
+    pub highest: bool,
+    pub user_id: String,
+    pub author: String,
+    /// (type, enabled, delay ISO-8601, user id)
+    pub triggers: Vec<(i32, bool, String, String)>,
+    pub exec_actions: Vec<ExecAction>,
+    pub other_actions: usize,
+}
+
+impl TaskInfo {
+    pub fn has_logon_or_boot(&self) -> bool {
+        self.triggers.iter().any(|t| t.0 == TRIGGER_LOGON || t.0 == TRIGGER_BOOT)
+    }
+    pub fn logon_or_boot_delay(&self) -> Option<String> {
+        self.triggers.iter().find(|t| (t.0 == TRIGGER_LOGON || t.0 == TRIGGER_BOOT) && !t.2.is_empty()).map(|t| t.2.clone())
+    }
+}
+
+/// OLE automation DATE (days since 1899-12-30, local) to a timestamp.
+fn ole_date(d: f64) -> Option<DateTime<Local>> {
+    if d <= 1.0 {
+        return None;
+    }
+    let base = NaiveDate::from_ymd_opt(1899, 12, 30)?.and_hms_opt(0, 0, 0)?;
+    let t = base + chrono::Duration::milliseconds((d * 86_400_000.0).round() as i64);
+    // "Never run" is reported as 1999-11-30.
+    if t.date() == NaiveDate::from_ymd_opt(1999, 11, 30)? {
+        return None;
+    }
+    Local.from_local_datetime(&t).earliest()
+}
+
+fn bstr_get(f: impl FnOnce(*mut BSTR) -> windows::core::Result<()>) -> String {
+    let mut b = BSTR::new();
+    if f(&mut b).is_ok() { String::from_utf16_lossy(&b) } else { String::new() }
+}
+
+pub fn read(t: &IRegisteredTask) -> TaskInfo {
+    let mut info = TaskInfo::default();
+    unsafe {
+        info.path = t.Path().map(|b| String::from_utf16_lossy(&b)).unwrap_or_default();
+        info.name = t.Name().map(|b| String::from_utf16_lossy(&b)).unwrap_or_default();
+        info.enabled = t.Enabled().map(|v| v.as_bool()).unwrap_or(false);
+        info.state = t.State().map(|s| s.0).unwrap_or(0);
+        info.last_run = t.LastRunTime().ok().and_then(ole_date);
+        info.last_result = t.LastTaskResult().unwrap_or(0);
+        info.next_run = t.NextRunTime().ok().and_then(ole_date);
+        let Ok(def) = t.Definition() else { return info };
+        if let Ok(p) = def.Principal() {
+            let mut rl = TASK_RUNLEVEL_TYPE::default();
+            if p.RunLevel(&mut rl).is_ok() {
+                info.highest = rl == TASK_RUNLEVEL_HIGHEST;
+            }
+            info.user_id = bstr_get(|b| p.UserId(b));
+        }
+        if let Ok(ri) = def.RegistrationInfo() {
+            info.author = bstr_get(|b| ri.Author(b));
+        }
+        if let Ok(tc) = def.Triggers() {
+            let mut n = 0;
+            let _ = tc.Count(&mut n);
+            for i in 1..=n {
+                let Ok(tr) = tc.get_Item(i) else { continue };
+                let mut ty = TASK_TRIGGER_TYPE2::default();
+                let _ = tr.Type(&mut ty);
+                let mut en = VARIANT_BOOL::default();
+                let _ = tr.Enabled(&mut en);
+                let (delay, user) = if let Ok(lt) = tr.cast::<ILogonTrigger>() {
+                    (bstr_get(|b| lt.Delay(b)), bstr_get(|b| lt.UserId(b)))
+                } else if let Ok(bt) = tr.cast::<IBootTrigger>() {
+                    (bstr_get(|b| bt.Delay(b)), String::new())
+                } else {
+                    (String::new(), String::new())
+                };
+                info.triggers.push((ty.0, en.as_bool(), delay, user));
+            }
+        }
+        if let Ok(ac) = def.Actions() {
+            let mut n = 0;
+            let _ = ac.Count(&mut n);
+            for i in 1..=n {
+                let Ok(a) = ac.get_Item(i) else { continue };
+                match a.cast::<IExecAction>() {
+                    Ok(x) => info.exec_actions.push(ExecAction {
+                        path: bstr_get(|b| x.Path(b)),
+                        args: bstr_get(|b| x.Arguments(b)),
+                        work_dir: bstr_get(|b| x.WorkingDirectory(b)),
+                    }),
+                    Err(_) => info.other_actions += 1,
+                }
+            }
+        }
+    }
+    info
+}
+
+/// Every registered task, including hidden ones, recursively.
+pub fn all() -> windows::core::Result<Vec<TaskInfo>> {
+    let svc = connect()?;
+    let mut out = vec![];
+    unsafe {
+        let root = svc.GetFolder(&BSTR::from("\\"))?;
+        walk(&root, &mut out);
+    }
+    Ok(out)
+}
+
+unsafe fn walk(folder: &ITaskFolder, out: &mut Vec<TaskInfo>) {
+    unsafe {
+        if let Ok(tasks) = folder.GetTasks(TASK_ENUM_HIDDEN.0) {
+            let n = tasks.Count().unwrap_or(0);
+            for i in 1..=n {
+                if let Ok(t) = tasks.get_Item(&VARIANT::from(i)) {
+                    out.push(read(&t));
+                }
+            }
+        }
+        if let Ok(subs) = folder.GetFolders(0) {
+            let n = subs.Count().unwrap_or(0);
+            for i in 1..=n {
+                if let Ok(f) = subs.get_Item(&VARIANT::from(i)) {
+                    walk(&f, out);
+                }
+            }
+        }
+    }
+}
+
+pub fn get(path: &str) -> windows::core::Result<IRegisteredTask> {
+    let svc = connect()?;
+    unsafe {
+        let (dir, name) = split_path(path);
+        let f = svc.GetFolder(&BSTR::from(dir.as_str()))?;
+        f.GetTask(&BSTR::from(name.as_str()))
+    }
+}
+
+fn split_path(path: &str) -> (String, String) {
+    let p = if path.starts_with('\\') { path.to_string() } else { format!("\\{path}") };
+    match p.rfind('\\') {
+        Some(0) => ("\\".into(), p[1..].to_string()),
+        Some(i) => (p[..i].to_string(), p[i + 1..].to_string()),
+        None => ("\\".into(), p),
+    }
+}
+
+pub fn find(path: &str) -> Option<TaskInfo> {
+    get(path).ok().map(|t| read(&t))
+}
+
+pub fn get_enabled(path: &str) -> windows::core::Result<bool> {
+    unsafe { Ok(get(path)?.Enabled()?.as_bool()) }
+}
+
+pub fn set_enabled(path: &str, enabled: bool) -> windows::core::Result<()> {
+    unsafe { get(path)?.SetEnabled(vbool(enabled)) }
+}
+
+pub fn run(path: &str) -> windows::core::Result<()> {
+    unsafe {
+        get(path)?.Run(&VARIANT::default())?;
+    }
+    Ok(())
+}
+
+/// Human description of a task's last result code.
+pub fn result_text(code: i32) -> String {
+    match code as u32 {
+        0 => crate::core::t("成功", "OK").into(),
+        0x41300 => crate::core::t("就绪", "ready").into(),
+        0x41301 => crate::core::t("正在运行", "running").into(),
+        0x41303 => crate::core::t("还没运行过", "has not run").into(),
+        0x41306 => crate::core::t("被终止", "terminated").into(),
+        0x8004131F => crate::core::t("已有实例在运行", "an instance is already running").into(),
+        0x800710E0 => crate::core::t("操作员或管理员拒绝了请求", "refused by operator or administrator").into(),
+        0xC000013A => crate::core::t("被 Ctrl+C 结束", "ended by Ctrl+C").into(),
+        0x80070002 => crate::core::t("找不到文件", "file not found").into(),
+        0x80070005 => crate::core::t("拒绝访问", "access denied").into(),
+        c => format!("0x{c:08X}"),
+    }
+}
+
+pub fn is_failure(code: i32) -> bool {
+    !matches!(code as u32, 0 | 0x41300 | 0x41301 | 0x41303 | 0x41325 | 0x8004131F)
+}
+
+/// Parse an ISO-8601 duration like PT30S, PT1M30S, P1D.
+pub fn parse_duration(s: &str) -> Option<std::time::Duration> {
+    let s = s.trim();
+    let rest = s.strip_prefix('P')?;
+    let (date, time) = match rest.find('T') {
+        Some(i) => (&rest[..i], &rest[i + 1..]),
+        None => (rest, ""),
+    };
+    let mut secs = 0f64;
+    let mut num = String::new();
+    for c in date.chars() {
+        if c.is_ascii_digit() || c == '.' {
+            num.push(c);
+        } else {
+            let v: f64 = num.parse().ok()?;
+            num.clear();
+            secs += v * match c { 'Y' => 365.0 * 86400.0, 'M' => 30.0 * 86400.0, 'W' => 7.0 * 86400.0, 'D' => 86400.0, _ => return None };
+        }
+    }
+    for c in time.chars() {
+        if c.is_ascii_digit() || c == '.' {
+            num.push(c);
+        } else {
+            let v: f64 = num.parse().ok()?;
+            num.clear();
+            secs += v * match c { 'H' => 3600.0, 'M' => 60.0, 'S' => 1.0, _ => return None };
+        }
+    }
+    Some(std::time::Duration::from_secs_f64(secs))
+}
+
+// ---------------------------------------------------------------- our own logon task
+
+pub struct SelfTaskSpec<'a> {
+    pub name: &'a str,
+    pub exe: &'a str,
+    pub args: &'a str,
+    pub user: &'a str,
+    pub description: &'a str,
+}
+
+/// Per-user logon task, normal privileges, no delay, normal priority, no time limit.
+pub fn register_logon_task(spec: &SelfTaskSpec) -> windows::core::Result<()> {
+    let svc = connect()?;
+    unsafe {
+        let def = svc.NewTask(0)?;
+        let ri = def.RegistrationInfo()?;
+        ri.SetDescription(&BSTR::from(spec.description))?;
+        ri.SetAuthor(&BSTR::from(spec.user))?;
+        let p = def.Principal()?;
+        p.SetUserId(&BSTR::from(spec.user))?;
+        p.SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN)?;
+        p.SetRunLevel(TASK_RUNLEVEL_LUA)?;
+        let s = def.Settings()?;
+        s.SetEnabled(VARIANT_TRUE)?;
+        s.SetDisallowStartIfOnBatteries(VARIANT_FALSE)?;
+        s.SetStopIfGoingOnBatteries(VARIANT_FALSE)?;
+        s.SetExecutionTimeLimit(&BSTR::from("PT0S"))?;
+        s.SetMultipleInstances(TASK_INSTANCES_IGNORE_NEW)?;
+        // Default 7 (below normal) would be inherited by every program we start.
+        s.SetPriority(5)?;
+        s.SetRestartCount(3)?;
+        s.SetRestartInterval(&BSTR::from("PT1M"))?;
+        s.SetStartWhenAvailable(VARIANT_FALSE)?;
+        let tr = def.Triggers()?.Create(TASK_TRIGGER_LOGON)?;
+        let lt: ILogonTrigger = tr.cast()?;
+        lt.SetUserId(&BSTR::from(spec.user))?;
+        lt.SetEnabled(VARIANT_TRUE)?;
+        let a = def.Actions()?.Create(TASK_ACTION_EXEC)?;
+        let x: IExecAction = a.cast()?;
+        x.SetPath(&BSTR::from(spec.exe))?;
+        x.SetArguments(&BSTR::from(spec.args))?;
+        if let Some(d) = std::path::Path::new(spec.exe).parent() {
+            x.SetWorkingDirectory(&BSTR::from(d.to_string_lossy().as_ref()))?;
+        }
+        let root = svc.GetFolder(&BSTR::from("\\"))?;
+        let e = VARIANT::default();
+        root.RegisterTaskDefinition(&BSTR::from(spec.name), &def, TASK_CREATE_OR_UPDATE.0, &e, &e, TASK_LOGON_INTERACTIVE_TOKEN, &e)?;
+    }
+    Ok(())
+}
+
+pub fn delete_task(path: &str) -> windows::core::Result<()> {
+    let svc = connect()?;
+    let (dir, name) = split_path(path);
+    unsafe {
+        let f = svc.GetFolder(&BSTR::from(dir.as_str()))?;
+        f.DeleteTask(&BSTR::from(name.as_str()), 0)
+    }
+}

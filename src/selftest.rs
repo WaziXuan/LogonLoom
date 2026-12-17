@@ -1,0 +1,302 @@
+//! `logonloom --selftest [pure|orchestrate|system]`
+//! All data goes to a temporary folder; registry writes touch only values named LogonLoomSelfTest*.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use winreg::enums::*;
+use winreg::RegKey;
+
+use crate::changes::{self, judge, Switch, Verdict};
+use crate::core::{self, paths, split_command};
+use crate::inventory::{self, approved, ApprovedRef, NativeState};
+use crate::orchestrate::*;
+use crate::takeover;
+
+struct T {
+    pass: usize,
+    fail: usize,
+}
+
+impl T {
+    fn check(&mut self, name: &str, ok: bool, detail: impl std::fmt::Debug) {
+        if ok {
+            self.pass += 1;
+            println!("  ok   {name}");
+        } else {
+            self.fail += 1;
+            println!("  FAIL {name}: {detail:?}");
+        }
+    }
+}
+
+pub fn run(which: Option<&str>) -> i32 {
+    let tmp = std::env::temp_dir().join(format!("LogonLoom-selftest-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    paths::set_root(tmp.clone());
+    paths::ensure();
+    let mut t = T { pass: 0, fail: 0 };
+    let all = which.is_none();
+    if all || which == Some("pure") {
+        println!("[pure]");
+        pure(&mut t);
+    }
+    if all || which == Some("orchestrate") {
+        println!("[orchestrate]");
+        orchestrate(&mut t);
+    }
+    if all || which == Some("system") {
+        println!("[system]");
+        system(&mut t, &tmp);
+    }
+    println!("== {} passed, {} failed (data in {})", t.pass, t.fail, tmp.display());
+    if t.fail == 0 {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    if t.fail == 0 { 0 } else { 1 }
+}
+
+// ---------------------------------------------------------------- pure logic
+
+fn pure(t: &mut T) {
+    let fake = |files: &'static [&'static str]| move |p: &str| files.iter().any(|f| f.eq_ignore_ascii_case(p));
+    let ex = fake(&[r"C:\Program Files\App\app.exe", r"C:\Tools\x.exe"]);
+    let p = split_command(r#""C:\Program Files\App\app.exe" --hidden"#, &ex);
+    t.check("quoted path", p.exe.as_deref() == Some(r"C:\Program Files\App\app.exe") && p.args == "--hidden" && !p.ambiguous, &p);
+    let p = split_command(r"C:\Program Files\App\app.exe /bg", &ex);
+    t.check("unquoted path with spaces", p.exe.as_deref() == Some(r"C:\Program Files\App\app.exe") && p.args == "/bg" && p.ambiguous, &p);
+    let p = split_command(r"C:\Tools\x -a -b", &ex);
+    t.check("missing .exe extension", p.exe.as_deref() == Some(r"C:\Tools\x.exe") && p.args == "-a -b", &p);
+
+    t.check("approved: absent = enabled", approved::parse(None) == NativeState::Enabled, "");
+    t.check("approved: 02 = enabled", approved::parse(Some(&[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])) == NativeState::Enabled, "");
+    t.check("approved: 03 = disabled", approved::parse(Some(&[3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8])) == NativeState::Disabled, "");
+    t.check("approved: 06/07", approved::parse(Some(&[6; 12])) == NativeState::Enabled && approved::parse(Some(&[7; 12])) == NativeState::Disabled, "");
+    let c = approved::compose(false);
+    t.check("compose disabled has FILETIME", c.len() == 12 && c[0] == 3 && c[4..].iter().any(|&b| b != 0), &c);
+
+    for line in ["process clash-verge.exe", "tcp 127.0.0.1:7897 x3", "url https://www.gstatic.com/generate_204 proxy=http://127.0.0.1:7897 expect=204"] {
+        let c = Condition::parse(line);
+        t.check(&format!("condition round-trip: {line}"), c.as_ref().map(|c| c.to_string() == line).unwrap_or(false), &c);
+    }
+    let tcp = Condition::parse("tcp localhost:2048").unwrap();
+    t.check("tcp default needs 2 consecutive", tcp.consecutive == 2, tcp.consecutive);
+    for bad in ["tcp nohost", "url ftp://x", "url https://x proxy=socks4://y", "ping 1.1.1.1", "tcp a:99999"] {
+        t.check(&format!("rejects: {bad}"), Condition::parse(bad).is_err(), bad);
+    }
+
+    let mut cfg = ManagedConfig::default();
+    let mk = |n: &str, deps: &[&str]| {
+        let mut i = ManagedItem::new(n, Target { kind: TargetKind::Exe, path: format!(r"C:\{n}.exe"), args: String::new(), work_dir: String::new(), ps_bypass: false, use_pwsh: false });
+        i.depends_on = deps.iter().map(|s| s.to_string()).collect();
+        i
+    };
+    cfg.items = vec![mk("a", &["b"]), mk("b", &["c"]), mk("c", &[])];
+    t.check("no cycle", cfg.find_cycle().is_none() && cfg.validate().is_empty(), cfg.validate());
+    cfg.items[2].depends_on = vec!["a".into()];
+    let cyc = cfg.find_cycle();
+    t.check("cycle found", cyc.as_ref().map(|c| c.len() == 4).unwrap_or(false), &cyc);
+    cfg.items[2].depends_on = vec!["nope".into()];
+    t.check("unknown dependency reported", cfg.validate().iter().any(|e| e.contains("nope")), cfg.validate());
+
+    t.check("duration PT1M30S", crate::tasks::parse_duration("PT1M30S") == Some(Duration::from_secs(90)), "");
+    t.check("duration P1DT2H", crate::tasks::parse_duration("P1DT2H") == Some(Duration::from_secs(93600)), "");
+
+    let sw = |d: &str| Switch { approved: Some(ApprovedRef { machine: false, sub_key: "Run".into(), value_name: "x".into() }), data: Some(d.into()), ..Default::default() };
+    let none = Switch { approved: Some(ApprovedRef { machine: false, sub_key: "Run".into(), value_name: "x".into() }), ..Default::default() };
+    let (a, b) = (none.clone(), sw("AwAAAAAAAAAAAAAA"));
+    t.check("undo: unchanged since → restore", judge(&a, &b, &b) == Verdict::Restore, "");
+    t.check("undo: already original", judge(&a, &b, &a) == Verdict::AlreadyRestored, "");
+    t.check("undo: someone re-enabled with 02 → conflict", judge(&a, &b, &sw("AgAAAAAAAAAAAAAA")) == Verdict::Conflict, "");
+    t.check("undo: Explorer re-stamped 03 → still ours", judge(&a, &b, &sw("AwAAAAECAwQFBgcI")) == Verdict::Restore, "");
+}
+
+// ---------------------------------------------------------------- coordinator with fakes
+
+struct FakeLauncher {
+    log: Mutex<Vec<(String, Instant)>>,
+    fail: Vec<String>,
+    running: Vec<String>,
+    active: AtomicUsize,
+    peak: AtomicUsize,
+    hold: Duration,
+}
+
+impl Launcher for FakeLauncher {
+    fn launch(&self, item: &ManagedItem) -> Result<Launched, String> {
+        let n = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(n, Ordering::SeqCst);
+        std::thread::sleep(self.hold);
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        self.log.lock().unwrap().push((item.name.clone(), Instant::now()));
+        if self.fail.contains(&item.name) { Err("boom".into()) } else { Ok(Launched { pid: Some(1), how: "fake".into() }) }
+    }
+    fn find_running(&self, item: &ManagedItem) -> Option<(u32, String)> {
+        self.running.contains(&item.name).then(|| (42, item.name.clone()))
+    }
+}
+
+/// tcp conditions on port 1 never pass; others pass after `after` checks.
+struct FakeChecker {
+    calls: AtomicUsize,
+    after: usize,
+}
+impl Checker for FakeChecker {
+    fn check(&self, c: &Condition) -> (bool, String) {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if c.port == 1 {
+            return (false, "never".into());
+        }
+        (n > self.after, format!("call {n}"))
+    }
+}
+
+fn item(name: &str, group: Group, delay: u32, deps: &[&str]) -> ManagedItem {
+    let mut i = ManagedItem::new(name, Target { kind: TargetKind::Exe, path: format!(r"C:\fake\{name}.exe"), args: String::new(), work_dir: String::new(), ps_bypass: false, use_pwsh: false });
+    i.group = group;
+    i.delay_seconds = delay;
+    i.depends_on = deps.iter().map(|s| s.to_string()).collect();
+    i.timeout_seconds = 3;
+    i
+}
+
+fn orchestrate(t: &mut T) {
+    let mut cfg = ManagedConfig::default();
+    cfg.group_delays.insert(Group::Delayed, 1);
+    cfg.max_concurrency = 2;
+    let mut clash = item("clash", Group::High, 0, &[]);
+    clash.ready_when = vec![Condition::parse("tcp 127.0.0.1:7897").unwrap()];
+    let rc = item("claude-rc", Group::Medium, 0, &["clash"]);
+    let watt = item("watt", Group::Medium, 1, &[]);
+    let steam = item("steam", Group::Delayed, 0, &[]);
+    let broken = item("broken", Group::Low, 0, &[]);
+    let after_broken = item("after-broken", Group::Low, 0, &["broken"]);
+    let mut never = item("never-ready", Group::Low, 0, &[]);
+    never.ready_when = vec![Condition::parse("tcp 127.0.0.1:1").unwrap()];
+    never.timeout_seconds = 1;
+    let already = item("already", Group::Medium, 0, &[]);
+    let mut off = item("off", Group::Medium, 0, &[]);
+    off.enabled = false;
+    cfg.items = vec![steam, rc, clash, watt, broken, after_broken, never, already, off];
+
+    let fl = Arc::new(FakeLauncher { log: Mutex::new(vec![]), fail: vec!["broken".into()], running: vec!["already".into()], active: AtomicUsize::new(0), peak: AtomicUsize::new(0), hold: Duration::from_millis(150) });
+    let fc = Arc::new(FakeChecker { calls: AtomicUsize::new(0), after: 2 });
+    let start = Instant::now();
+    let mut co = Coordinator::new(cfg, fl.clone(), fc, chrono::Local::now(), "manual", "selftest");
+    co.poll_min = Duration::from_millis(50);
+    co.poll_max = Duration::from_millis(100);
+    let co = Arc::new(co);
+    let s = co.run(None);
+    let log = fl.log.lock().unwrap().clone();
+    let at = |n: &str| log.iter().find(|(x, _)| x == n).map(|(_, i)| i.duration_since(start).as_secs_f64());
+    let last = |n: &str| s.last.values().zip(s.last.keys()).find(|(_, k)| co.summary.lock().unwrap().events.iter().any(|e| &e.item_id == *k && e.item_name == n)).map(|(v, _)| *v);
+    let state = |n: &str| last(n);
+
+    t.check("clash ready", state("clash") == Some(ItemState::Ready), state("clash"));
+    t.check("claude-rc waits for clash readiness", matches!((at("clash"), at("claude-rc")), (Some(a), Some(b)) if b > a), (at("clash"), at("claude-rc")));
+    t.check("watt delayed ~1s from base", at("watt").map(|x| x >= 0.95).unwrap_or(false), at("watt"));
+    t.check("delayed group +1s", at("steam").map(|x| x >= 0.95).unwrap_or(false), at("steam"));
+    t.check("failed launch reported", state("broken") == Some(ItemState::Failed), state("broken"));
+    t.check("dependent of failed item blocked, not launched", state("after-broken") == Some(ItemState::Blocked) && at("after-broken").is_none(), state("after-broken"));
+    t.check("readiness timeout", state("never-ready") == Some(ItemState::TimedOut), state("never-ready"));
+    t.check("already running is skipped", state("already") == Some(ItemState::AlreadyRunning) && at("already").is_none(), state("already"));
+    t.check("disabled item untouched", state("off") == Some(ItemState::Disabled) && at("off").is_none(), state("off"));
+    t.check("concurrency limit 2", fl.peak.load(Ordering::SeqCst) <= 2, fl.peak.load(Ordering::SeqCst));
+    t.check("whole run under 4s", start.elapsed() < Duration::from_secs(4), start.elapsed());
+}
+
+// ---------------------------------------------------------------- real system, harmless targets
+
+fn system(t: &mut T, tmp: &Path) {
+    // 1. Silent launch of a .ps1 and a .cmd: both must run and leave a marker.
+    let ps1 = tmp.join("probe.ps1");
+    let m1 = tmp.join("ps1.ok");
+    std::fs::write(&ps1, format!("Set-Content -LiteralPath '{}' -Value ok", m1.display())).unwrap();
+    let cmd = tmp.join("probe.cmd");
+    let m2 = tmp.join("cmd.ok");
+    std::fs::write(&cmd, format!("@echo ok> \"{}\"\r\n", m2.display())).unwrap();
+    let l = SilentLauncher;
+    for (f, m, bypass) in [(&ps1, &m1, true), (&cmd, &m2, false)] {
+        let mut it = ManagedItem::new("probe", Target { kind: TargetKind::Script, path: f.to_string_lossy().into(), args: String::new(), work_dir: String::new(), ps_bypass: bypass, use_pwsh: false });
+        it.skip_if_running = false;
+        let r = l.launch(&it);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !m.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        t.check(&format!("silent launch {}", f.extension().unwrap().to_string_lossy()), r.is_ok() && m.exists(), &r);
+    }
+    t.check("generic host never counts as running", l.find_running(&ManagedItem::new("x", Target { kind: TargetKind::Exe, path: r"C:\Windows\System32\cmd.exe".into(), args: String::new(), work_dir: String::new(), ps_bypass: false, use_pwsh: false })).is_none(), "");
+
+    // 2. TCP condition against a local listener.
+    let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = lst.local_addr().unwrap().port();
+    let ok = NetChecker.check(&Condition::parse(&format!("tcp 127.0.0.1:{port}")).unwrap());
+    drop(lst);
+    t.check("tcp condition on a live port", ok.0, &ok);
+    let bad = NetChecker.check(&Condition::parse("tcp 127.0.0.1:1").unwrap());
+    t.check("tcp condition on a closed port", !bad.0, &bad);
+
+    // 3. HKCU Run value: disable, undo, take over, release — then remove everything.
+    let name = "LogonLoomSelfTest";
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (run, _) = hkcu.create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run").unwrap();
+    let target = core::system_dir().join("whoami.exe").to_string_lossy().to_string();
+    run.set_value(name, &format!("\"{target}\" /?")).unwrap();
+    let aref = ApprovedRef { machine: false, sub_key: "Run".into(), value_name: name.into() };
+    let _ = approved::write(&aref, None);
+    let find = || {
+        let m = ManagedConfig::load();
+        inventory::scan(&inventory::ScanOptions { verify_signatures: false, mine_ids: &[], managed_origin_ids: &m.origin_ids() }).entries.into_iter().find(|e| e.value_name == name && e.kind == inventory::SourceKind::Run && !e.machine)
+    };
+    let e = find();
+    t.check("scan sees test Run value", e.as_ref().map(|e| e.state == NativeState::Enabled && e.can_toggle && e.exe.as_deref().map(|x| x.eq_ignore_ascii_case(&target)).unwrap_or(false)).unwrap_or(false), e.as_ref().map(|e| (&e.exe, e.state)));
+    if let Some(e) = e {
+        let r = changes::set_enabled(&e, false, changes::Action::Disable, None, "selftest");
+        let now = approved::parse(approved::read(&aref).as_deref());
+        t.check("disable writes StartupApproved 03", r.is_ok() && now == NativeState::Disabled, (&r.as_ref().err(), now));
+        if let Ok(rec) = r {
+            let u = changes::undo(&rec.op_id);
+            t.check("undo restores 'absent'", u.is_ok() && approved::read(&aref).is_none(), &u);
+            let h = changes::history();
+            t.check("history shows undone", h.iter().any(|x| x.op_id == rec.op_id && x.status == changes::Status::Undone), h.len());
+        }
+        // Conflict: after disabling, someone sets 02 → undo must refuse.
+        if let Ok(rec) = changes::set_enabled(&e, false, changes::Action::Disable, None, "selftest") {
+            let _ = approved::write(&aref, Some(&approved::compose(true)));
+            let u = changes::undo(&rec.op_id);
+            t.check("undo refuses after outside change", u.is_err(), &u);
+            let _ = approved::write(&aref, None);
+        }
+        // Take over then release.
+        let e = find().unwrap();
+        let mut cfg = ManagedConfig::default();
+        let tk = takeover::take_inner(&e, &mut cfg, Group::High, 0, false);
+        let off = approved::parse(approved::read(&aref).as_deref()) == NativeState::Disabled;
+        t.check("take-over disables original, keeps the value", tk.is_ok() && off && run.get_value::<String, _>(name).is_ok(), &tk.as_ref().err());
+        let e2 = find();
+        t.check("scan marks it managed and mine", e2.as_ref().map(|e| e.managed && e.tier == inventory::Tier::Mine).unwrap_or(false), e2.as_ref().map(|e| (e.managed, e.tier)));
+        if let Ok(it) = tk {
+            let mut cfg = ManagedConfig::load();
+            let r = takeover::release(&it.id, &mut cfg);
+            t.check("release restores 'absent' and removes item", r.is_ok() && approved::read(&aref).is_none() && ManagedConfig::load().items.is_empty(), &r);
+        }
+        // A disabled entry stays disabled through take-over and release.
+        let _ = approved::write(&aref, Some(&approved::compose(false)));
+        let e = find().unwrap();
+        let mut cfg = ManagedConfig::default();
+        if let Ok(it) = takeover::take_inner(&e, &mut cfg, Group::High, 0, false) {
+            t.check("taking over a disabled entry gives a disabled item", !it.enabled, it.enabled);
+            let mut cfg = ManagedConfig::load();
+            let _ = takeover::release(&it.id, &mut cfg);
+            t.check("…and it is still disabled after release", approved::parse(approved::read(&aref).as_deref()) == NativeState::Disabled, "");
+        } else {
+            t.check("take over disabled entry", false, "failed");
+        }
+    }
+    let _ = run.delete_value(name);
+    let _ = approved::write(&aref, None);
+    t.check("cleanup", run.get_value::<String, _>(name).is_err() && approved::read(&aref).is_none(), "");
+}

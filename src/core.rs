@@ -1,0 +1,439 @@
+//! Shared plumbing: paths, JSON files, logging, bilingual strings, command-line parsing,
+//! session and process helpers.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use chrono::{DateTime, Local, TimeZone};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+
+// ---------------------------------------------------------------- i18n
+
+static ENGLISH: AtomicBool = AtomicBool::new(false);
+
+pub fn set_english(v: bool) {
+    ENGLISH.store(v, Ordering::Relaxed);
+}
+pub fn english() -> bool {
+    ENGLISH.load(Ordering::Relaxed)
+}
+/// Pick the Chinese or English text.
+pub fn t<'a>(zh: &'a str, en: &'a str) -> &'a str {
+    if english() { en } else { zh }
+}
+/// Bilingual `format!`: `tf!("中文{}", "English {}", x)`.
+#[macro_export]
+macro_rules! tf {
+    ($zh:literal, $en:literal $(, $a:expr)* $(,)?) => {
+        if $crate::core::english() { format!($en $(, $a)*) } else { format!($zh $(, $a)*) }
+    };
+}
+
+// ---------------------------------------------------------------- paths
+
+static ROOT: OnceLock<Mutex<PathBuf>> = OnceLock::new();
+
+fn root_cell() -> &'static Mutex<PathBuf> {
+    ROOT.get_or_init(|| {
+        let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        Mutex::new(base.join("LogonLoom"))
+    })
+}
+
+pub mod paths {
+    use super::*;
+    pub fn root() -> PathBuf {
+        root_cell().lock().unwrap().clone()
+    }
+    /// Used by self-tests to work in a throwaway directory.
+    pub fn set_root(p: PathBuf) {
+        *root_cell().lock().unwrap() = p;
+    }
+    pub fn config() -> PathBuf { root().join("config.json") }
+    pub fn managed() -> PathBuf { root().join("managed.json") }
+    pub fn baseline() -> PathBuf { root().join("baseline.json") }
+    pub fn history_dir() -> PathBuf { root().join("history") }
+    pub fn sessions_dir() -> PathBuf { root().join("sessions") }
+    pub fn logs_dir() -> PathBuf { root().join("logs") }
+    pub fn changes() -> PathBuf { history_dir().join("changes.jsonl") }
+    pub fn launches() -> PathBuf { history_dir().join(format!("launches-{}.jsonl", Local::now().format("%Y-%m"))) }
+    pub fn exe() -> PathBuf { std::env::current_exe().unwrap_or_else(|_| PathBuf::from("logonloom.exe")) }
+    pub fn ensure() {
+        for d in [root(), history_dir(), sessions_dir(), logs_dir()] {
+            let _ = fs::create_dir_all(d);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- logging
+
+static LOG_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn log(msg: impl AsRef<str>) {
+    let _g = LOG_LOCK.lock();
+    let dir = paths::logs_dir();
+    let _ = fs::create_dir_all(&dir);
+    let f = dir.join("app.log");
+    if fs::metadata(&f).map(|m| m.len() > 2_000_000).unwrap_or(false) {
+        let _ = fs::rename(&f, dir.join("app.log.old"));
+    }
+    if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(&f) {
+        let _ = writeln!(fh, "{} [{}] {}", Local::now().format("%Y-%m-%d %H:%M:%S%.3f"), std::process::id(), msg.as_ref());
+    }
+}
+
+// ---------------------------------------------------------------- JSON files
+
+/// Load JSON, falling back to `<file>.bak`, then to `Default`.
+pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> T {
+    for p in [path.to_path_buf(), bak(path)] {
+        if let Ok(s) = fs::read_to_string(&p) {
+            match serde_json::from_str(&s) {
+                Ok(v) => return v,
+                Err(e) => log(format!("load {} failed: {e}", p.display())),
+            }
+        }
+    }
+    T::default()
+}
+
+fn bak(p: &Path) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(".bak");
+    PathBuf::from(s)
+}
+
+/// Atomic save: write temp, flush, keep previous as .bak, rename over.
+pub fn save_json<T: Serialize>(path: &Path, v: &T) -> std::io::Result<()> {
+    if let Some(d) = path.parent() {
+        fs::create_dir_all(d)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(serde_json::to_string_pretty(v)?.as_bytes())?;
+        f.sync_all()?;
+    }
+    if path.exists() {
+        let _ = fs::copy(path, bak(path));
+    }
+    fs::rename(&tmp, path)
+}
+
+static APPEND_LOCK: Mutex<()> = Mutex::new(());
+
+/// Append one JSON line and flush to disk. Errors are returned so callers can refuse to proceed.
+pub fn append_jsonl<T: Serialize>(path: &Path, v: &T) -> std::io::Result<()> {
+    let _g = APPEND_LOCK.lock();
+    if let Some(d) = path.parent() {
+        fs::create_dir_all(d)?;
+    }
+    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut line = serde_json::to_string(v)?;
+    line.push('\n');
+    f.write_all(line.as_bytes())?;
+    f.sync_all()
+}
+
+pub fn read_jsonl<T: DeserializeOwned>(path: &Path) -> Vec<T> {
+    let Ok(f) = File::open(path) else { return vec![] };
+    BufReader::new(f)
+        .lines()
+        .map_while(Result::ok)
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str(&l).ok())
+        .collect()
+}
+
+// ---------------------------------------------------------------- settings
+
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+#[serde(default)]
+pub struct AppConfig {
+    pub schema_version: u32,
+    pub english: bool,
+    pub show_windows_items: bool,
+    /// Entry ids the user marked as "mine".
+    pub mine_ids: Vec<String>,
+    pub notify_new_entries: bool,
+    pub notes: std::collections::BTreeMap<String, String>,
+}
+
+impl AppConfig {
+    pub fn load() -> Self {
+        if !paths::config().exists() {
+            return AppConfig { schema_version: 1, notify_new_entries: true, ..Default::default() };
+        }
+        load_json(&paths::config())
+    }
+    pub fn save(&self) -> std::io::Result<()> {
+        save_json(&paths::config(), self)
+    }
+    pub fn is_mine(&self, id: &str) -> bool {
+        self.mine_ids.iter().any(|x| x == id)
+    }
+}
+
+// ---------------------------------------------------------------- strings
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+pub fn from_wide(buf: &[u16]) -> String {
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..n])
+}
+
+/// Expand %VAR% references.
+pub fn expand_env(s: &str) -> String {
+    use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+    let w = wide(s);
+    let mut buf = vec![0u16; 4096];
+    let n = unsafe { ExpandEnvironmentStringsW(windows::core::PCWSTR(w.as_ptr()), Some(&mut buf)) } as usize;
+    if n == 0 || n > buf.len() {
+        return s.to_string();
+    }
+    from_wide(&buf)
+}
+
+pub fn quote(a: &str) -> String {
+    if !a.is_empty() && !a.contains(' ') && !a.contains('"') { a.to_string() } else { format!("\"{}\"", a.replace('"', "\\\"")) }
+}
+
+pub fn system_dir() -> PathBuf {
+    let win = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    win.join("System32")
+}
+pub fn windows_dir() -> PathBuf {
+    std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+pub fn is_under_windows(p: &str) -> bool {
+    let w = windows_dir().to_string_lossy().to_lowercase() + "\\";
+    p.to_lowercase().starts_with(&w)
+}
+
+// ---------------------------------------------------------------- command lines
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedCmd {
+    pub exe: Option<String>,
+    pub args: String,
+    /// Unquoted path containing spaces: CreateProcess may pick a different file.
+    pub ambiguous: bool,
+}
+
+/// Split a Windows command line into program and arguments, CreateProcess-style.
+pub fn split_command(raw: &str, exists: &dyn Fn(&str) -> bool) -> ParsedCmd {
+    let s = expand_env(raw.trim());
+    if s.is_empty() {
+        return ParsedCmd { exe: None, args: String::new(), ambiguous: false };
+    }
+    if let Some(rest) = s.strip_prefix('"') {
+        return match rest.find('"') {
+            Some(end) => ParsedCmd { exe: Some(with_exe(&rest[..end], exists)), args: rest[end + 1..].trim().to_string(), ambiguous: false },
+            None => ParsedCmd { exe: Some(rest.to_string()), args: String::new(), ambiguous: false },
+        };
+    }
+    let parts: Vec<&str> = s.split(' ').collect();
+    for i in 1..=parts.len() {
+        let cand = parts[..i].join(" ");
+        let full = with_exe(&cand, exists);
+        if exists(&full) {
+            return ParsedCmd { exe: Some(full), args: parts[i..].join(" ").trim().to_string(), ambiguous: cand.contains(' ') };
+        }
+    }
+    ParsedCmd { exe: Some(with_exe(parts[0], exists)), args: parts[1..].join(" ").trim().to_string(), ambiguous: false }
+}
+
+fn with_exe(p: &str, exists: &dyn Fn(&str) -> bool) -> String {
+    if exists(p) {
+        return p.to_string();
+    }
+    let has_ext = Path::new(p).extension().is_some();
+    if !has_ext && exists(&format!("{p}.exe")) {
+        return format!("{p}.exe");
+    }
+    if !p.contains('\\') && !p.contains('/') {
+        let name = if has_ext { p.to_string() } else { format!("{p}.exe") };
+        let sys = system_dir().join(&name);
+        if exists(&sys.to_string_lossy()) {
+            return sys.to_string_lossy().into_owned();
+        }
+    }
+    p.to_string()
+}
+
+pub fn file_exists(p: &str) -> bool {
+    Path::new(p).is_file()
+}
+
+// ---------------------------------------------------------------- time
+
+pub fn filetime_to_local(ft: i64) -> Option<DateTime<Local>> {
+    if ft <= 0 {
+        return None;
+    }
+    // FILETIME: 100ns ticks since 1601-01-01 UTC.
+    let unix_100ns = ft - 116_444_736_000_000_000;
+    let secs = unix_100ns.div_euclid(10_000_000);
+    let nanos = (unix_100ns.rem_euclid(10_000_000) * 100) as u32;
+    Local.timestamp_opt(secs, nanos).single()
+}
+
+pub fn local_to_filetime(t: DateTime<Local>) -> i64 {
+    let utc = t.timestamp() * 10_000_000 + (t.timestamp_subsec_nanos() / 100) as i64;
+    utc + 116_444_736_000_000_000
+}
+
+// ---------------------------------------------------------------- session / processes
+
+pub mod session {
+    use super::*;
+    use windows::Win32::System::RemoteDesktop::{WTSFreeMemory, WTSQuerySessionInformationW, WTSINFOW, WTSSessionInfo, WTS_CURRENT_SERVER_HANDLE};
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+
+    pub fn current_id() -> u32 {
+        let mut sid = 0u32;
+        unsafe {
+            let _ = ProcessIdToSessionId(GetCurrentProcessId(), &mut sid);
+        }
+        sid
+    }
+
+    /// Logon time of this interactive session.
+    pub fn logon_time() -> Option<DateTime<Local>> {
+        unsafe {
+            let mut buf = windows::core::PWSTR::null();
+            let mut bytes = 0u32;
+            if WTSQuerySessionInformationW(Some(WTS_CURRENT_SERVER_HANDLE), current_id(), WTSSessionInfo, &mut buf, &mut bytes).is_err() {
+                return None;
+            }
+            let info = &*(buf.0 as *const WTSINFOW);
+            let t = filetime_to_local(info.LogonTime);
+            WTSFreeMemory(buf.0 as _);
+            t
+        }
+    }
+
+    pub fn boot_time() -> DateTime<Local> {
+        let up = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+        Local::now() - chrono::Duration::milliseconds(up as i64)
+    }
+
+    pub fn user_name() -> String {
+        format!("{}\\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default())
+    }
+}
+
+pub mod procs {
+    use super::*;
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    #[derive(Debug, Clone)]
+    pub struct Proc {
+        pub pid: u32,
+        pub name: String,
+        pub path: Option<String>,
+    }
+
+    pub fn image_path(pid: u32) -> Option<String> {
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut buf = vec![0u16; 1024];
+            let mut n = buf.len() as u32;
+            let r = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut n);
+            let _ = CloseHandle(h);
+            r.ok().map(|_| String::from_utf16_lossy(&buf[..n as usize]))
+        }
+    }
+
+    pub fn start_time(pid: u32) -> Option<DateTime<Local>> {
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+            let r = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u);
+            let _ = CloseHandle(h);
+            r.ok()?;
+            filetime_to_local(((c.dwHighDateTime as i64) << 32) | c.dwLowDateTime as i64)
+        }
+    }
+
+    /// Processes in the current session.
+    pub fn in_session() -> Vec<Proc> {
+        let sid = session::current_id();
+        let mut out = vec![];
+        unsafe {
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
+            let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            if Process32FirstW(snap, &mut e).is_ok() {
+                loop {
+                    let mut ps = 0u32;
+                    if ProcessIdToSessionId(e.th32ProcessID, &mut ps).is_ok() && ps == sid {
+                        let name = from_wide(&e.szExeFile);
+                        out.push(Proc { pid: e.th32ProcessID, name, path: image_path(e.th32ProcessID) });
+                    }
+                    if Process32NextW(snap, &mut e).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+        out
+    }
+
+    /// Generic hosts whose name alone never proves a target is running.
+    pub const GENERIC_HOSTS: &[&str] = &[
+        "powershell.exe", "pwsh.exe", "cmd.exe", "conhost.exe", "wscript.exe", "cscript.exe", "node.exe", "python.exe", "pythonw.exe",
+        "py.exe", "rundll32.exe", "mshta.exe", "java.exe", "javaw.exe", "dotnet.exe", "explorer.exe", "svchost.exe",
+    ];
+
+    pub fn is_generic_host(exe: &str) -> bool {
+        let f = Path::new(exe).file_name().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+        GENERIC_HOSTS.contains(&f.as_str())
+    }
+
+    /// Match by full path (preferred) or by exe file name.
+    pub fn find_running(m: &str) -> Option<Proc> {
+        let m = expand_env(m.trim().trim_matches('"'));
+        if m.is_empty() {
+            return None;
+        }
+        let is_path = m.contains('\\');
+        let want_name = Path::new(&m).file_name().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let want_name = if want_name.ends_with(".exe") { want_name } else { format!("{want_name}.exe") };
+        let ml = m.to_lowercase();
+        in_session().into_iter().find(|p| {
+            if is_path { p.path.as_deref().map(|x| x.to_lowercase() == ml).unwrap_or(false) } else { p.name.to_lowercase() == want_name }
+        })
+    }
+}
+
+/// Attach to the parent console (for CLI modes of a GUI-subsystem exe).
+pub fn attach_console() {
+    unsafe {
+        let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS);
+    }
+}
+
+pub fn new_id() -> String {
+    use std::sync::atomic::AtomicU64;
+    static C: AtomicU64 = AtomicU64::new(0);
+    let n = C.fetch_add(1, Ordering::Relaxed);
+    let t = Local::now().timestamp_nanos_opt().unwrap_or_default() as u64;
+    // splitmix64 over time, pid and a counter: unique and evenly spread, so any prefix is usable.
+    let mut z = t ^ ((std::process::id() as u64) << 40) ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    format!("{z:016x}")
+}
