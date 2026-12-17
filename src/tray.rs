@@ -55,13 +55,26 @@ pub fn find_tray() -> Option<(HWND, bool)> {
     }
 }
 
+fn tray_lock_held() -> bool {
+    use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    let name = core::wide("Local\\LogonLoom.Tray");
+    match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name.as_ptr())) } {
+        Ok(h) => {
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(h) };
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// For the window, on the user's click: ask the tray to leave (it finishes a run first) and start this build.
 pub fn restart_tray() -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     if let Some((h, _)) = find_tray() {
         unsafe { PostMessageW(Some(h), WM_COMMAND, WPARAM(ID_EXIT), LPARAM(0)) }.map_err(|e| e.to_string())?;
         let until = Instant::now() + Duration::from_secs(180);
-        while find_tray().is_some() {
+        // Its lock, not its window: the window goes first while a run may still be finishing.
+        while tray_lock_held() {
             if Instant::now() > until {
                 return Err(t("旧托盘还没有退出（可能还在启动程序），稍后再试", "The old tray has not left yet (it may still be launching); try again later").into());
             }
