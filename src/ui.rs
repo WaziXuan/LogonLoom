@@ -507,7 +507,7 @@ fn clickable_chip(ui: &mut egui::Ui, text: &str, tone: Tone) -> egui::Response {
         }
         resp
     };
-    sinking(ui, paint).0.on_hover_cursor(egui::CursorIcon::PointingHand)
+    feel(ui, Feel::Button, paint).0.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// State as a small mark and plain text. The mark's shape differs too, so colour is never the only sign:
@@ -618,35 +618,78 @@ fn sink(ctx: &egui::Context, resp: &egui::Response) -> f32 {
     s.x
 }
 
-/// Draws something that can be pushed, and lets it sink as a whole while it is: `f` paints it and gives its response.
-/// Small things shrink by a larger part, so that it shows on them too. Also says how far it is down.
-fn sinking(ui: &mut egui::Ui, f: impl FnOnce(&mut egui::Ui) -> egui::Response) -> (egui::Response, f32) {
+/// How something answers being pushed, as in WinUI: only what is an item of its own moves as a whole.
+#[derive(Clone, Copy, PartialEq)]
+enum Feel {
+    /// Sidebar items and cards: sinks, as Windows' tiles do.
+    Tile,
+    /// Buttons with a label stay where they are and fade a little.
+    Button,
+    /// Coloured buttons have no other fill for the pointer, so they fade a little under it too.
+    Accent,
+    /// The symbol gives way, its button stays.
+    Icon,
+    /// What opens a menu or a list: its arrow dips.
+    Chevron,
+}
+
+/// Draws something that can be pushed: `f` paints it and gives its response. Also says how far it is down.
+fn feel(ui: &mut egui::Ui, kind: Feel, f: impl FnOnce(&mut egui::Ui) -> egui::Response) -> (egui::Response, f32) {
+    use egui::emath::TSTransform;
     let (ctx, layer) = (ui.ctx().clone(), ui.layer_id());
     let next = || ctx.graphics_mut(|g| g.entry(layer).next_idx());
     let from = next();
-    // The outline is for the keyboard's focus; sinking is enough of an answer to the mouse.
-    let outline = ui.visuals().widgets.active.bg_stroke;
+    // The outline and the brighter fill are for the keyboard's focus; under the mouse a button gets quieter instead.
+    let focus = ui.visuals().widgets.active;
     let mouse = ui.input(|i| i.pointer.any_down());
     if mouse {
-        ui.visuals_mut().widgets.active.bg_stroke = Stroke::NONE;
+        let w = &mut ui.visuals_mut().widgets;
+        (w.active.bg_stroke, w.active.weak_bg_fill) = (Stroke::NONE, w.inactive.weak_bg_fill);
     }
     let r = f(ui);
     if mouse {
-        ui.visuals_mut().widgets.active.bg_stroke = outline;
+        ui.visuals_mut().widgets.active = focus;
     }
     let to = next();
-    let down = sink(&ctx, &r);
-    if down != 0.0 {
-        let s = 1.0 - (5.0 / r.rect.width().max(1.0)).clamp(0.03, 0.1) * down;
-        let sunk = egui::emath::TSTransform::new(r.rect.center().to_vec2() * (1.0 - s) + vec2(0.0, down), s);
-        ctx.graphics_mut(|g| g.entry(layer).transform_range(from, to, sunk));
+    let down = if matches!(kind, Feel::Button | Feel::Accent) { 0.0 } else { sink(&ctx, &r) };
+    let around = |c: egui::Pos2, s: f32, y: f32| TSTransform::new(c.to_vec2() * (1.0 - s) + vec2(0.0, y), s);
+    if kind == Feel::Tile {
+        if down != 0.0 {
+            ctx.graphics_mut(|g| g.entry(layer).transform_range(from, to, around(r.rect.center(), 1.0 - 0.045 * down, down)));
+        }
+        return (r, down);
+    }
+    let fade = |name: &str, on: bool| ctx.animate_bool_with_time(r.id.with(name), on, 0.083);
+    let dim = 0.24 * fade("dim", r.is_pointer_button_down_on()) + if kind == Feel::Accent { 0.1 * fade("over", r.hovered()) } else { 0.0 };
+    if dim > 0.0 || down != 0.0 {
+        ctx.graphics_mut(|g| {
+            let list = g.entry(layer);
+            for i in from.0..to.0 {
+                list.mutate_shape(egui::layers::ShapeIdx(i), |s| {
+                    if down != 0.0 && let egui::Shape::Text(x) = &s.shape {
+                        match kind {
+                            Feel::Icon => s.shape.transform(around(r.rect.center(), 1.0 - 0.16 * down, 0.0)),
+                            Feel::Chevron if x.galley.text().starts_with(I_CHEV_D) => s.shape.transform(TSTransform::from_translation(vec2(0.0, 2.5 * down))),
+                            _ => {}
+                        }
+                    }
+                    if dim > 0.0 {
+                        egui::epaint::shape_transform::adjust_colors(&mut s.shape, move |c| {
+                            // Stands for "the text's own colour", which is faded by itself.
+                            if *c != Color32::PLACEHOLDER {
+                                *c = c.gamma_multiply(1.0 - dim);
+                            }
+                        });
+                    }
+                });
+            }
+        });
     }
     (r, down)
 }
 
-/// A button that sinks when pushed.
 fn press(ui: &mut egui::Ui, b: egui::Button) -> egui::Response {
-    sinking(ui, |ui| ui.add(b)).0
+    feel(ui, Feel::Button, |ui| ui.add(b)).0
 }
 
 /// Where the two edges are now. With `stretch` it moves like the bar in Windows' own navigation (the curves are
@@ -825,9 +868,14 @@ fn paint_switch(ui: &egui::Ui, rect: Rect, resp: egui::Response, on: bool, enabl
     if !on {
         p.rect_stroke(rect, 10, Stroke::new(1.0, BORDER_STRONG().gamma_multiply(a)), StrokeKind::Inside);
     }
-    let x = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, k);
+    // WinUI's knob: 12 at rest, 14 under the pointer, stretched to 17 × 14 while pushed.
+    let (w, h) = if enabled && resp.is_pointer_button_down_on() { (17.0, 14.0) } else if enabled && resp.hovered() { (14.0, 14.0) } else { (12.0, 12.0) };
+    let secs = if motion() { 0.083 } else { 0.0 };
+    let w = ui.ctx().animate_value_with_time(resp.id.with("w"), w, secs);
+    let h = ui.ctx().animate_value_with_time(resp.id.with("h"), h, secs);
+    let x = egui::lerp(rect.left() + 10.0 + (w - h) / 2.0..=rect.right() - 10.0 - (w - h) / 2.0, k);
     let knob = if on { Color32::WHITE } else { pal::c(0x7A7A84, 0xB4B4BC) };
-    p.circle_filled(egui::pos2(x, rect.center().y), if resp.hovered() && enabled { 6.5 } else { 6.0 }, knob.gamma_multiply(a));
+    p.rect_filled(Rect::from_center_size(egui::pos2(x, rect.center().y), vec2(w, h)), h / 2.0, knob.gamma_multiply(a));
     if resp.has_focus() {
         p.rect_stroke(rect.expand(2.0), 12, Stroke::new(1.5, ACCENT()), StrokeKind::Inside);
     }
@@ -839,7 +887,8 @@ fn paint_switch(ui: &egui::Ui, rect: Rect, resp: egui::Response, on: bool, enabl
 }
 
 fn icon_button(ui: &mut egui::Ui, code: char, tip: &str) -> egui::Response {
-    let r = press(ui, egui::Button::new(ico(code, 13.0, TEXT2())).frame_when_inactive(false).min_size(vec2(28.0, 28.0)));
+    let b = egui::Button::new(ico(code, 13.0, TEXT2())).frame_when_inactive(false).min_size(vec2(28.0, 28.0));
+    let r = feel(ui, Feel::Icon, |ui| ui.add(b)).0;
     if tip.is_empty() { r } else { r.on_hover_text(tip) }
 }
 
@@ -857,9 +906,9 @@ fn number(ui: &mut egui::Ui, d: egui::DragValue) -> egui::Response {
 }
 
 /// The small arrow that says "a menu opens here".
-fn opens(mut j: egui::text::LayoutJob) -> egui::text::LayoutJob {
-    j.append(&I_CHEV_D.to_string(), 7.0, egui::TextFormat { font_id: FontId::new(9.0, icons()), color: TEXT3(), valign: Align::Center, ..Default::default() });
-    j
+fn opens(j: egui::text::LayoutJob) -> egui::Button<'static> {
+    // A text of its own, so that it can move by itself.
+    egui::Button::new((j, ico(I_CHEV_D, 9.0, TEXT3()))).gap(7.0).min_size(vec2(0.0, 28.0))
 }
 
 /// A text field with an outline, so it is seen as one on any surface.
@@ -875,16 +924,16 @@ fn field(ui: &mut egui::Ui, e: egui::TextEdit) -> egui::Response {
 /// ⋯ with a menu behind it.
 fn more_menu(ui: &mut egui::Ui, col: Color32, f: impl FnOnce(&mut egui::Ui)) {
     let b = egui::Button::new(ico(I_MORE, 13.0, col)).frame_when_inactive(false).min_size(vec2(28.0, 28.0));
-    menu_button(ui, b, f);
+    menu_button(ui, Feel::Icon, b, f);
 }
 
 /// The menu itself is drawn elsewhere and stays as it is.
-fn menu_button(ui: &mut egui::Ui, b: egui::Button, f: impl FnOnce(&mut egui::Ui)) {
-    sinking(ui, |ui| egui::containers::menu::MenuButton::from_button(b).ui(ui, f).0);
+fn menu_button(ui: &mut egui::Ui, kind: Feel, b: egui::Button, f: impl FnOnce(&mut egui::Ui)) {
+    feel(ui, kind, |ui| egui::containers::menu::MenuButton::from_button(b).ui(ui, f).0);
 }
 
 fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    press(ui, egui::Button::new(sbt(text, 13.0, Color32::WHITE)).fill(ACCENT_FILL()).stroke(Stroke::NONE).min_size(vec2(0.0, 28.0)))
+    feel(ui, Feel::Accent, |ui| ui.add(egui::Button::new(sbt(text, 13.0, Color32::WHITE)).fill(ACCENT_FILL()).stroke(Stroke::NONE).min_size(vec2(0.0, 28.0)))).0
 }
 
 fn button(ui: &mut egui::Ui, text: &str) -> egui::Response {
@@ -892,7 +941,7 @@ fn button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 }
 
 fn primary_ico_button(ui: &mut egui::Ui, code: char, text: &str) -> egui::Response {
-    press(ui, egui::Button::new(ico_txt(code, text, 13.0, semibold(), Color32::WHITE)).fill(ACCENT_FILL()).stroke(Stroke::NONE).min_size(vec2(0.0, 28.0)))
+    feel(ui, Feel::Accent, |ui| ui.add(egui::Button::new(ico_txt(code, text, 13.0, semibold(), Color32::WHITE)).fill(ACCENT_FILL()).stroke(Stroke::NONE).min_size(vec2(0.0, 28.0)))).0
 }
 
 /// A button after which Windows asks for permission.
@@ -905,7 +954,7 @@ fn shield_button(ui: &mut egui::Ui, text: &str, primary: bool) -> egui::Response
 
 fn danger_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let (bg, border, fg) = Tone::Red.colors();
-    press(ui, egui::Button::new(sbt(text, 13.0, fg)).fill(bg).stroke(Stroke::new(1.0, border)).min_size(vec2(0.0, 28.0)))
+    feel(ui, Feel::Accent, |ui| ui.add(egui::Button::new(sbt(text, 13.0, fg)).fill(bg).stroke(Stroke::new(1.0, border)).min_size(vec2(0.0, 28.0)))).0
 }
 
 fn card() -> Frame {
@@ -1945,7 +1994,7 @@ impl eframe::App for App {
 
 /// Also says how far it is pushed down.
 fn nav_item(ui: &mut egui::Ui, icon: char, label: &str, selected: bool, badge: Option<(String, Tone)>) -> (egui::Response, f32) {
-    let (resp, down) = sinking(ui, |ui| {
+    let (resp, down) = feel(ui, Feel::Tile, |ui| {
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
         nav_paint(ui, rect, &resp, icon, label, selected, badge);
         resp
@@ -2091,7 +2140,7 @@ impl App {
                         ui.painter().text(r.left_top() + vec2(40.0, 32.0), Align2::LEFT_CENTER, what, FontId::new(11.0, FontFamily::Proportional), if *tone == Tone::Red { DANGER() } else { TEXT3() });
                         resp
                     };
-                    to_logon = sinking(ui, paint).0.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+                    to_logon = feel(ui, Feel::Tile, paint).0.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
                 }
                 if let Some(v) = self.upd.offered().map(|r| r.version.clone()) {
                     let paint = |ui: &mut egui::Ui| {
@@ -2109,7 +2158,7 @@ impl App {
                         p.text(r.left_top() + vec2(40.0, 33.0), Align2::LEFT_CENTER, format!("LogonLoom {v}"), FontId::new(11.0, FontFamily::Proportional), TEXT3());
                         resp
                     };
-                    if sinking(ui, paint).0.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    if feel(ui, Feel::Tile, paint).0.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         self.upd_open = true;
                     }
                 }
@@ -2919,7 +2968,7 @@ fn dep_picker(ui: &mut egui::Ui, others: &[(String, String, bool)], deps: &mut V
         p.text(rect.right_center() - vec2(12.0, 0.0), Align2::RIGHT_CENTER, I_CHEV_D, FontId::new(9.0, icons()), TEXT2());
         resp
     };
-    let mut resp = sinking(ui, paint).0.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let mut resp = feel(ui, Feel::Chevron, paint).0.on_hover_cursor(egui::CursorIcon::PointingHand);
     if cut && !open {
         resp = resp.on_hover_text(names.join("\n"));
     }
@@ -2986,14 +3035,13 @@ impl App {
         let launching = self.active.is_some();
         let managed = &mut self.managed;
         let takeable: Vec<(&str, &str, &str)> = self.scan.iter().flat_map(|s| &s.entries).filter(|e| e.can_take_over && !e.managed && e.tier != Tier::Windows).map(|e| (e.id.as_str(), e.name.as_str(), e.source_label.as_str())).collect();
-        let wide = |text: egui::text::LayoutJob| egui::Button::new(text).min_size(vec2(0.0, 28.0));
         page_header(ui, t("启动计划", "Startup plan"), |ui| {
             ui.add_enabled_ui(!launching && !managed.items.is_empty(), |ui| {
                 if primary_ico_button(ui, I_PLAY, t("立即启动", "Start now")).on_hover_text(t("启动计划中的所有应用。正在运行的应用不会重启。", "Starts every app in the plan. Running apps aren't restarted.")).clicked() {
                     launch = true;
                 }
             });
-            menu_button(ui, wide(opens(ico_txt(I_ADD, t("添加", "Add"), 13.0, FontFamily::Proportional, TEXT()))), |ui| {
+            menu_button(ui, Feel::Chevron, opens(ico_txt(I_ADD, t("添加", "Add"), 13.0, FontFamily::Proportional, TEXT())), |ui| {
                 ui.set_min_width(300.0);
                 ui.label(txt(t("从启动应用中选择", "Choose from startup apps"), 12.0, TEXT3()));
                 if takeable.is_empty() {
@@ -3019,7 +3067,7 @@ impl App {
                     ui.close();
                 }
             });
-            menu_button(ui, wide(opens(egui::text::LayoutJob::simple_singleline(t("启动选项", "Startup options").into(), FontId::new(13.0, FontFamily::Proportional), TEXT2()))), |ui| {
+            menu_button(ui, Feel::Chevron, opens(egui::text::LayoutJob::simple_singleline(t("启动选项", "Startup options").into(), FontId::new(13.0, FontFamily::Proportional), TEXT2())), |ui| {
                 ui.set_min_width(250.0);
                 // Written once the value is settled, not on every step of a drag.
                 let settled = |r: &egui::Response| r.drag_stopped() || r.lost_focus() || (r.changed() && !r.dragged() && !r.has_focus());
@@ -3085,7 +3133,7 @@ impl App {
                     ui.painter().text(egui::pos2(gt.right().max(r.left() + 36.0) + 10.0, r.center().y), Align2::LEFT_CENTER, what, FontId::new(12.0, FontFamily::Proportional), TEXT3());
                     let b = Rect::from_min_max(egui::pos2(r.right() - 76.0, r.top() + 2.0), r.right_bottom() - vec2(4.0, 2.0));
                     let job = ico_txt(I_ADD, t("添加", "Add"), 12.0, FontFamily::Proportional, if hov { ACCENT() } else { TEXT3() });
-                    if sinking(ui, |ui| ui.put(b, egui::Button::new(job).frame_when_inactive(false))).0.clicked() {
+                    if feel(ui, Feel::Button, |ui| ui.put(b, egui::Button::new(job).frame_when_inactive(false))).0.clicked() {
                         add = Some(g);
                     }
                     ui.add_space(6.0);
@@ -3375,7 +3423,7 @@ impl App {
                         TargetKind::Script => t("脚本 (.ps1、.cmd、.vbs)", "Script (.ps1, .cmd, .vbs)"),
                         TargetKind::Task => t("计划任务（用于需要管理员权限的应用）", "Scheduled task (for apps that need administrator rights)"),
                     };
-                    sinking(ui, |ui| egui::ComboBox::from_id_salt("kind").icon(combo_arrow).width(300.0).selected_text(kind_label(it.target.kind)).show_ui(ui, |ui| {
+                    feel(ui, Feel::Chevron, |ui| egui::ComboBox::from_id_salt("kind").icon(combo_arrow).width(300.0).selected_text(kind_label(it.target.kind)).show_ui(ui, |ui| {
                         for k in [TargetKind::Exe, TargetKind::Shortcut, TargetKind::Script, TargetKind::Task] {
                             ui.selectable_value(&mut it.target.kind, k, kind_label(k));
                         }
@@ -3728,7 +3776,7 @@ impl App {
         let mut pick: Option<String> = None;
         let label = |r: &RunSummary| format!("{} · {}", r.base_at.map(|b| b.format("%m-%d %H:%M:%S").to_string()).unwrap_or_default(), if r.base_kind == "logon" { t("登录", "Sign-in") } else { t("手动", "Manual") });
         page_header(ui, t("启动时间线", "Timeline"), |ui| {
-            sinking(ui, |ui| egui::ComboBox::from_id_salt("run").icon(combo_arrow).width(210.0).selected_text(label(r)).show_ui(ui, |ui| {
+            feel(ui, Feel::Chevron, |ui| egui::ComboBox::from_id_salt("run").icon(combo_arrow).width(210.0).selected_text(label(r)).show_ui(ui, |ui| {
                 for (i, r) in self.runs.iter().enumerate() {
                     let bad = r.last.values().any(|s| s.is_bad());
                     let text = ico_txt(if bad { I_WARN } else { I_CHECK }, &label(r), 13.0, FontFamily::Proportional, if bad { DANGER() } else { TEXT() });
