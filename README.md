@@ -4,6 +4,8 @@ English | [简体中文](README.zh-CN.md)
 
 A startup manager and sign-in orchestrator for Windows. A single exe, written in Rust.
 
+![Startup apps](docs/images/apps-en.png)
+
 - **Startup apps.** One window for Run / RunOnce, Startup folders, scheduled tasks and automatic services, plus special places such as Winlogon, IFEO, policy Run and WMI subscriptions. Entries are grouped into my apps, other apps and Windows components. Missing files, unquoted paths and tasks whose last run failed are pointed out.
 - **Safe switches.** Switches work the way Task Manager's do (StartupApproved, enabling and disabling tasks). Every change is written to a journal first and read back afterwards. Changes can be undone; if another program has touched the same switch since, the undo is refused rather than overwriting it.
 - **Startup plan.** When you add an app to the plan, its original Windows entry is kept but disabled, so it can be restored exactly as it was. Apps start by priority (High, Medium, Low, Delayed), and each one can have:
@@ -15,6 +17,10 @@ A startup manager and sign-in orchestrator for Windows. A single exe, written in
 - **Small tray app.** The tray part uses plain Win32 and very little memory. It watches for new startup entries, and can turn off entries that an app has switched back on by itself. The window is a separate process that opens on demand and exits when closed.
 
 The interface is available in English and Simplified Chinese.
+
+| Startup plan | Timeline |
+|---|---|
+| ![Startup plan](docs/images/plan-en.png) | ![Timeline](docs/images/timeline-en.png) |
 
 ## Build and install
 

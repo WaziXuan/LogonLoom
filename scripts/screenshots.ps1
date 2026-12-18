@@ -1,0 +1,115 @@
+# Take the README's pictures. Every app shown is made up: the window reads its data from a
+# temporary folder (`--root`), never scans this PC, and never writes a Windows setting.
+# The window opens on a desktop of its own that is never shown, so it cannot appear in front of
+# anything or take the focus; LogonLoom saves the pictures itself. Run with PowerShell 7.
+$ErrorActionPreference = 'Stop'
+$exe = (Resolve-Path (Join-Path $PSScriptRoot '..\target\release\logonloom.exe')).Path
+$out = Join-Path $PSScriptRoot '..\docs\images'
+New-Item -ItemType Directory -Force $out | Out-Null
+Add-Type -AssemblyName System.Drawing
+Add-Type @'
+using System; using System.ComponentModel; using System.Runtime.InteropServices; using System.Text;
+public static class Hidden {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  struct SI { public int cb; public string r, desktop, title; public int x, y, w, h, cw, ch, fill, flags; public short show, n; public IntPtr r2, i, o, e; }
+  [StructLayout(LayoutKind.Sequential)] struct PI { public IntPtr p, t; public int pid, tid; }
+  [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateDesktopW(string n, IntPtr d, IntPtr m, int f, uint a, IntPtr s);
+  [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr d);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool CreateProcessW(string a, StringBuilder c, IntPtr x, IntPtr y, bool i, uint f, IntPtr e, string d, ref SI s, out PI p);
+  [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+  [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr h, uint c);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  // Below-normal priority; only the process started here is ever stopped.
+  public static bool Run(string cmd, uint ms) {
+    IntPtr d = CreateDesktopW("LogonLoomShots", IntPtr.Zero, IntPtr.Zero, 0, 0x10000000, IntPtr.Zero);
+    if (d == IntPtr.Zero) throw new Win32Exception();
+    try {
+      var s = new SI(); s.cb = Marshal.SizeOf(s); s.desktop = "WinSta0\\LogonLoomShots"; PI p;
+      if (!CreateProcessW(null, new StringBuilder(cmd), IntPtr.Zero, IntPtr.Zero, false, 0x4000, IntPtr.Zero, null, ref s, out p)) throw new Win32Exception();
+      bool done = WaitForSingleObject(p.p, ms) == 0;
+      if (!done) { TerminateProcess(p.p, 1); WaitForSingleObject(p.p, 3000); }
+      CloseHandle(p.t); CloseHandle(p.p); return done;
+    } finally { CloseDesktop(d); }
+  }
+}
+'@
+
+function New-DemoRoot([bool]$En) {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('LogonLoom-demo-' + $(if ($En) { 'en' } else { 'zh' }))
+    if (Test-Path $root) { Remove-Item $root -Recurse -Force }
+    New-Item -ItemType Directory -Force "$root\sessions", "$root\history" | Out-Null
+    function L($zh, $enText) { if ($En) { $enText } else { $zh } }
+    function Save($o, $name) { $o | ConvertTo-Json -Depth 12 | Set-Content (Join-Path $root $name) -Encoding utf8NoBOM }
+    Save ([ordered]@{ schema_version = 1; english = $En; notify_new_entries = $true }) 'config.json'
+
+    $reg = L '注册表' 'Registry'; $regAll = L '注册表（所有用户）' 'Registry (all users)'
+    $folder = L '启动文件夹' 'Startup folder'; $task = L '计划任务' 'Scheduled task'; $svc = L '服务' 'Service'
+    function Entry($name, $kind, $label, $pub, [switch]$Off, [switch]$Admin, [switch]$Mine, [switch]$Managed, $health = 'Ok', $note = '') {
+        $path = "C:\Program Files\$name\$($name -replace ' ').exe"
+        $location = switch ($kind) { 'Task' { "\$name" } 'Service' { "HKLM\SYSTEM\CurrentControlSet\Services\$($name -replace ' ')" } 'StartupFolder' { "$name.lnk" } default { "$(if ($Admin) { 'HKLM' } else { 'HKCU' })\Software\Microsoft\Windows\CurrentVersion\Run" } }
+        [ordered]@{
+            id = "demo:$($name.ToLower())"; kind = $kind; machine = [bool]$Admin; location = $location; value_name = $name; name = $name
+            raw_command = "`"$path`""; exe = $path; args = ''; work_dir = ''; state = $(if ($Off) { 'Disabled' } else { 'Enabled' })
+            file = $(if ($health -eq 'Error') { 'Missing' } else { 'Present' }); publisher = $pub; signature = ''; tier = $(if ($Mine) { 'Mine' } else { 'ThirdParty' })
+            health = $health; health_note = $note; can_toggle = $true; toggle_block = ''; can_take_over = $kind -ne 'Service'; approved = $null; managed = [bool]$Managed
+            source_label = $label; extra = ''; fingerprint = $path.ToLower(); ambiguous_path = $false; elevated = $false; needs_admin = [bool]$Admin
+        }
+    }
+    $entries = @(
+        (Entry 'Proxy Client' StartupFolder $folder 'Contoso' -Off -Mine -Managed)
+        (Entry 'Remote Agent' Task $task 'Contoso' -Off -Mine -Managed)
+        (Entry 'Backup Script' Task $task '' -Mine)
+        (Entry 'Chat' Run $reg 'Fabrikam, Inc.' -Off -Managed)
+        (Entry 'Cloud Drive' Run $reg 'Northwind Traders')
+        (Entry 'Game Launcher' Run $reg 'Adventure Works' -Off)
+        (Entry 'Headset Control' Run $regAll 'Proseware, Inc.' -Admin)
+        (Entry 'Music Player' Run $reg 'Wide World Importers' -Off)
+        (Entry 'Old Printer Monitor' Run $regAll 'Litware, Inc.' -Admin -health Error -note (L '找不到文件' 'File not found'))
+        (Entry 'PDF Updater' Service $svc 'Tailspin Toys' -Admin)
+        (Entry 'Screen Capture' Run $reg 'Fabrikam, Inc.')
+        (Entry 'Update Helper' Task $task 'Litware, Inc.' -Admin)
+    )
+    Save ([ordered]@{ entries = $entries; errors = @(); took_ms = 0 }) 'demo-scan.json'
+
+    function Tcp($port) { [ordered]@{ kind = 'Tcp'; process = ''; host = '127.0.0.1'; port = $port; url = ''; proxy = ''; expect = @(); consecutive = 1 } }
+    function Item($id, $name, $group, $order, $deps, $ready, $delay = 0) {
+        [ordered]@{ id = $id; name = $name; enabled = $true; group = $group; order = $order; delay_seconds = $delay
+            target = [ordered]@{ kind = 'Exe'; path = "C:\Program Files\$name\$($name -replace ' ').exe"; args = ''; work_dir = ''; ps_bypass = $false; use_pwsh = $false }
+            skip_if_running = $true; running_match = ''; depends_on = @($deps); wait_for = @(); ready_when = @($ready); timeout_seconds = 60; auto_reclaim = $false; notes = '' }
+    }
+    Save ([ordered]@{ schema_version = 1; group_delays = [ordered]@{ High = 0; Medium = 0; Low = 0; Delayed = 30 }; max_concurrency = 4; items = @(
+            (Item a 'Proxy Client' High 0 @() @(Tcp 8080))
+            (Item b 'Remote Agent' Medium 0 @('a') @())
+            (Item c 'Chat' Medium 1 @('a') @())
+            (Item d 'Cloud Drive' Low 0 @() @() 5)) }) 'managed.json'
+
+    $base = (Get-Date).Date.AddHours(8); $run = $base.ToString('yyyyMMdd-HHmmss') + '-demo'
+    function Ev($id, $name, $at, $state, $detail = '', $id2 = $null) { [ordered]@{ run_id = $run; item_id = $id; item_name = $name; at = $base.AddSeconds($at).ToString('o'); offset = $at; state = $state; detail = $detail; pid = $id2 } }
+    $events = @(
+        (Ev a 'Proxy Client' 0.9 Launching), (Ev a 'Proxy Client' 1.2 Started 'exe' 4120), (Ev a 'Proxy Client' 1.2 WaitingReady 'tcp 127.0.0.1:8080'), (Ev a 'Proxy Client' 3.4 Ready)
+        (Ev b 'Remote Agent' 0.9 WaitingDependency 'Proxy Client'), (Ev b 'Remote Agent' 3.4 Launching), (Ev b 'Remote Agent' 3.9 Started 'exe' 5236)
+        (Ev c 'Chat' 0.9 WaitingDependency 'Proxy Client'), (Ev c 'Chat' 3.4 Launching), (Ev c 'Chat' 4.1 Started 'exe' 5544)
+        (Ev d 'Cloud Drive' 0.9 WaitingDelay '5 s'), (Ev d 'Cloud Drive' 5.0 Launching), (Ev d 'Cloud Drive' 5.5 Started 'exe' 6012))
+    Save ([ordered]@{ run_id = $run; session_id = 1; logon_at = $base.ToString('o'); base_at = $base.ToString('o'); base_kind = 'logon'; manager_started_at = $base.AddSeconds(0.8).ToString('o')
+            finished_at = $base.AddSeconds(5.5).ToString('o'); trigger = 'autostart'; events = $events; last = [ordered]@{ a = 'Ready'; b = 'Started'; c = 'Started'; d = 'Started' } }) "sessions\$run.json"
+    $root
+}
+
+function Save-Window([string]$Root, [string]$Tab, [string]$Theme, [string]$File) {
+    $play = Join-Path $Root 'play.txt'; $pic = Join-Path $Root 'pic.png'
+    "wait 900`nshot $pic`nwait 400" | Set-Content $play
+    $ok = [Hidden]::Run("`"$exe`" --ui `"--play=$play`" `"--root=$Root`" --theme=$Theme --tab=$Tab --size=1080x680", 15000)
+    if (-not (Test-Path $pic)) { throw "${File}: no picture (finished: $ok)" }
+    # Saved again: the program writes its PNG files uncompressed.
+    $b = [Drawing.Bitmap]::new($pic); $b.Save((Join-Path $out $File), [Drawing.Imaging.ImageFormat]::Png); $b.Dispose()
+    Remove-Item $pic
+    Write-Host "saved $File"
+}
+
+foreach ($lang in 'en', 'zh') {
+    $root = New-DemoRoot ($lang -eq 'en')
+    Save-Window $root inventory light "apps-$lang.png"
+    Save-Window $root managed light "plan-$lang.png"
+    Save-Window $root timeline dark "timeline-$lang.png"
+    Remove-Item $root -Recurse -Force
+}

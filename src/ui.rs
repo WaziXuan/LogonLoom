@@ -1111,6 +1111,14 @@ impl App {
         // Signatures stay on once asked for (each file is only checked once).
         let verify = verify || self.verified;
         let (english, keep) = (self.cfg.english, self.shot.is_none());
+        // A played script may bring made-up entries, for pictures that show nobody's PC.
+        if let Some(r) = self.play.is_some().then(|| std::fs::read_to_string(paths::root().join("demo-scan.json")).ok()).flatten().and_then(|s| serde_json::from_str::<ScanResult>(&s).ok()) {
+            let _ = tx.send((r, true, None));
+            self.rescan_at = None;
+            self.scanned_at = Some(std::time::Instant::now());
+            self.scan_rx = Some(rx);
+            return;
+        }
         std::thread::spawn(move || {
             crate::tasks::com_init();
             // Task Scheduler (COM, MTA) is only used off the UI thread.
@@ -3364,7 +3372,7 @@ impl App {
                 ("logon", Some(b), Some(m)) => (t("开始延迟", "Time to begin"), fmt_secs((m - b).num_milliseconds() as f64 / 1000.0)),
                 _ => (t("启动方式", "Started by"), t("手动", "Manual").to_string()),
             };
-            let cells = [(t("结果", "Result"), v, col), (t("总耗时", "Total"), fmt_secs(total), TEXT()), (t("应用", "App"), tf!("{} / {} 已启动", "{} of {} started", ls.iter().filter(|l| l.started).count(), ls.len()), TEXT()), (from.0, from.1, TEXT())];
+            let cells = [(t("结果", "Result"), v, col), (t("总耗时", "Total"), fmt_secs(total), TEXT()), (t("应用", "Apps"), tf!("{} / {} 已启动", "{} of {} started", ls.iter().filter(|l| l.started).count(), ls.len()), TEXT()), (from.0, from.1, TEXT())];
             let p = ui.painter().clone();
             let cw = band.width() / cells.len() as f32;
             for (i, (k, v, col)) in cells.into_iter().enumerate() {
@@ -3542,7 +3550,9 @@ impl App {
         ui.add_space(2.0);
         // Same table as the other pages: every cell centred on its row, long details wrap and grow the row.
         let one = sel.is_some() || ls.len() == 1;
-        let widths: &[f32] = if one { &[74.0, 104.0, 0.0, 28.0] } else { &[74.0, 132.0, 104.0, 0.0, 28.0] };
+        // "Waiting for another app" is the longest state in English.
+        let sw = if core::english() { 188.0 } else { 104.0 };
+        let widths: &[f32] = if one { &[74.0, sw, 0.0, 28.0] } else { &[74.0, 132.0, sw, 0.0, 28.0] };
         let k = widths.len() - 3;
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
