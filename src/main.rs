@@ -43,8 +43,8 @@ fn main() {
         std::process::exit(elevate::serve(args.get(1).map(String::as_str).unwrap_or("")));
     }
     if args.first().map(String::as_str) == Some("--version") {
+        // For programs to read (an update asks the new file): attaching a console could redirect it.
         use std::io::Write;
-        core::attach_console();
         let _ = writeln!(std::io::stdout(), "{VERSION}");
         std::process::exit(0);
     }

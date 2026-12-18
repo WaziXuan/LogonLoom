@@ -17,7 +17,10 @@ $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~"
 cargo build --release --locked -j 2 --target-dir target/publish
 if ($LASTEXITCODE) { throw 'the build failed' }
 $exe = 'target/publish/release/logonloom.exe'
-$says = (cmd /c "$($exe -replace '/', '\') --version" | Out-String).Trim()
+$out = New-TemporaryFile
+Start-Process -Wait -NoNewWindow (Resolve-Path $exe) -ArgumentList '--version' -RedirectStandardOutput $out
+$says = "$(Get-Content $out -Raw)".Trim()
+Remove-Item $out
 if ($says -ne $ver) { throw "the exe says '$says', not $ver" }
 "$exe  $ver  sha256 $((Get-FileHash $exe).Hash.ToLower())"
 if (-not $Publish) { return 'built and checked; nothing uploaded' }
