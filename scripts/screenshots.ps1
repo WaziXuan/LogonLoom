@@ -81,7 +81,11 @@ function New-DemoRoot([bool]$En) {
             (Item a 'Proxy Client' High 0 @() @(Tcp 8080))
             (Item b 'Remote Agent' Medium 0 @('a') @())
             (Item c 'Chat' Medium 1 @('a') @())
-            (Item d 'Cloud Drive' Low 0 @() @() 5)) }) 'managed.json'
+            (Item d 'Cloud Drive' Low 0 @() @() 5)) | ForEach-Object {
+                $from = $entries | Where-Object name -eq $_.name | Where-Object managed
+                if ($from) { $_.origin = [ordered]@{ entry_id = $from.id; source = $from.source_label; location = $from.location; value_name = $from.value_name; take_over_op = ''; original = @{}; disabled = @{} } }
+                $_
+            } }) 'managed.json'
 
     $base = (Get-Date).Date.AddHours(8); $run = $base.ToString('yyyyMMdd-HHmmss') + '-demo'
     function Ev($id, $name, $at, $state, $detail = '', $id2 = $null) { [ordered]@{ run_id = $run; item_id = $id; item_name = $name; at = $base.AddSeconds($at).ToString('o'); offset = $at; state = $state; detail = $detail; pid = $id2 } }

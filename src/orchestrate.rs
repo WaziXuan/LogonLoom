@@ -1,6 +1,6 @@
 //! Managed items: groups, delays from logon, dependencies, readiness conditions, silent launching.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -169,6 +169,12 @@ pub struct Origin {
     pub take_over_op: String,
     pub original: Switch,
     pub disabled: Switch,
+    /// The command of the Windows entry when it was taken over (empty: taken over before this was kept).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command: String,
+    /// What a shortcut pointed to, for when the shortcut is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<Target>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -265,6 +271,15 @@ impl ManagedConfig {
     pub fn resolve(&self, key: &str) -> Option<&ManagedItem> {
         self.items.iter().find(|i| i.id == key).or_else(|| self.items.iter().find(|i| i.name.eq_ignore_ascii_case(key)))
     }
+    /// Place for a new item at the end of its group.
+    pub fn next_order(&self, g: Group) -> i32 {
+        self.items.iter().filter(|i| i.group == g).map(|i| i.order + 1).max().unwrap_or(0)
+    }
+    /// `name`, with a number when it is taken: two apps may call their startup entry the same.
+    pub fn free_name(&self, name: &str) -> String {
+        let taken = |n: &str| self.items.iter().any(|i| i.name.eq_ignore_ascii_case(n));
+        if !taken(name) { name.into() } else { (2..).map(|n| format!("{name} ({n})")).find(|n| !taken(n)).unwrap() }
+    }
     pub fn origin_ids(&self) -> Vec<String> {
         self.items.iter().filter_map(|i| i.origin.as_ref().map(|o| o.entry_id.clone())).collect()
     }
@@ -278,23 +293,48 @@ impl ManagedConfig {
             }
             for d in &it.depends_on {
                 match self.resolve(d) {
-                    None => errs.push(tf!("“{}”依赖的应用“{}”不存在。", "'{}' depends on '{}', which doesn't exist.", it.name, d)),
-                    Some(x) if x.id == it.id => errs.push(tf!("“{}”不能依赖其自身。", "'{}' can't depend on itself.", it.name)),
-                    Some(x) if !x.enabled && it.enabled => errs.push(tf!("“{}”依赖的应用“{}”已禁用。", "'{}' depends on '{}', which is disabled.", it.name, x.name)),
+                    None => errs.push(tf!("“{}”依赖的应用“{}”不存在。", "“{}” depends on “{}”, which doesn't exist.", it.name, d)),
+                    Some(x) if x.id == it.id => errs.push(tf!("“{}”不能依赖其自身。", "“{}” can't depend on itself.", it.name)),
+                    Some(x) if !x.enabled && it.enabled => errs.push(tf!("“{}”依赖的应用“{}”已禁用。", "“{}” depends on “{}”, which is disabled.", it.name, x.name)),
                     _ => {}
                 }
             }
             if it.timeout_seconds == 0 && (!it.depends_on.is_empty() || !it.wait_for.is_empty() || !it.ready_when.is_empty()) {
-                errs.push(tf!("“{}”设置了条件，超时必须大于 0。", "'{}' has conditions, so its time-out must be more than 0.", it.name));
+                errs.push(tf!("“{}”设置了条件，超时必须大于 0。", "“{}” has conditions, so its time-out must be more than 0.", it.name));
             }
             if it.target.path.trim().is_empty() {
-                errs.push(tf!("请输入“{}”的路径。", "Enter a path for '{}'.", it.name));
+                errs.push(tf!("请输入“{}”的路径。", "Enter a path for “{}”.", it.name));
             }
         }
         if let Some(cycle) = self.find_cycle() {
             errs.push(tf!("应用之间存在循环依赖：{}", "Apps depend on each other in a loop: {}", cycle.join(" → ")));
         }
         errs
+    }
+
+    /// Every item that `id` waits for, directly or through others, as far as they pass `part`.
+    fn needs(&self, id: &str, part: &dyn Fn(&ManagedItem) -> bool) -> HashSet<String> {
+        let (mut seen, mut todo) = (HashSet::new(), vec![id.to_string()]);
+        while let Some(x) = todo.pop() {
+            let Some(it) = self.items.iter().find(|i| i.id == x) else { continue };
+            for d in it.depends_on.iter().filter_map(|d| self.resolve(d)).filter(|d| part(d)) {
+                if seen.insert(d.id.clone()) {
+                    todo.push(d.id.clone());
+                }
+            }
+        }
+        seen
+    }
+
+    /// Does `id` wait for itself in the end?
+    pub fn in_loop(&self, id: &str, part: &dyn Fn(&ManagedItem) -> bool) -> bool {
+        self.needs(id, part).contains(id)
+    }
+
+    /// Does waiting for what `id` needs never end?
+    fn meets_loop(&self, id: &str, part: &dyn Fn(&ManagedItem) -> bool) -> bool {
+        let n = self.needs(id, part);
+        n.contains(id) || n.iter().any(|x| self.in_loop(x, part))
     }
 
     pub fn find_cycle(&self) -> Option<Vec<String>> {
@@ -451,7 +491,8 @@ fn start_file(file: &str, args: &str, work_dir: &str, t: &Target) -> Result<Laun
         ),
         "cmd" | "bat" => (
             std::env::var("ComSpec").unwrap_or_else(|_| sys.join("cmd.exe").to_string_lossy().into()),
-            format!("/d /c \"{}{}\"", core::quote(file), if args.is_empty() { String::new() } else { format!(" {args}") }),
+            // Always quoted: to cmd, & and ( mean something in a path without spaces too.
+            format!("/d /c \"\"{file}\"{}\"", if args.is_empty() { String::new() } else { format!(" {args}") }),
         ),
         "vbs" | "js" => (sys.join("wscript.exe").to_string_lossy().into(), format!("//B //Nologo {}{}", core::quote(file), if args.is_empty() { String::new() } else { format!(" {args}") })),
         _ => (file.to_string(), args.to_string()),
@@ -529,12 +570,18 @@ impl Checker for NetChecker {
                 None => (false, t("未运行", "Not running").into()),
             },
             ConditionType::Tcp => {
+                let until = Instant::now() + budget;
                 let addrs: Vec<_> = match (c.host.as_str(), c.port).to_socket_addrs() {
                     Ok(a) => a.collect(),
                     Err(e) => return (false, e.to_string()),
                 };
                 for a in addrs {
-                    if TcpStream::connect_timeout(&a, budget.min(Duration::from_secs(1))).is_ok() {
+                    // One time limit for all addresses of a name.
+                    let left = until.saturating_duration_since(Instant::now()).min(Duration::from_secs(1));
+                    if left.is_zero() {
+                        break;
+                    }
+                    if TcpStream::connect_timeout(&a, left).is_ok() {
                         return (true, t("可连接", "Reachable").into());
                     }
                 }
@@ -636,12 +683,11 @@ pub struct Coordinator {
     cfg: ManagedConfig,
     launcher: Arc<dyn Launcher>,
     checker: Arc<dyn Checker>,
-    base: DateTime<Local>,
     base_instant: Instant,
     pub summary: Arc<Mutex<RunSummary>>,
     ready: Arc<(Mutex<HashMap<String, bool>>, Condvar)>,
-    /// (free slots, waiting items keyed by (group, order, id)) — slots go to the smallest waiting key.
-    slots: Arc<(Mutex<(usize, std::collections::BTreeSet<(Group, i32, String)>)>, Condvar)>,
+    /// Slots go to the smallest waiting key.
+    slots: Arc<(Mutex<Slots>, Condvar)>,
     pub cancel: Arc<AtomicBool>,
     pub poll_min: Duration,
     pub poll_max: Duration,
@@ -654,10 +700,27 @@ pub struct Coordinator {
     pub windows_grace: Duration,
 }
 
-/// How one launch attempt ended: settled (with the result for dependents), or the launch call failed.
+/// (group, order, id)
+type Key = (Group, i32, String);
+
+#[derive(Default)]
+struct Slots {
+    free: usize,
+    waiting: BTreeSet<Key>,
+    /// Due at once but still being looked up; a later item does not slip past these.
+    coming: BTreeSet<Key>,
+}
+
+/// How one launch attempt ended: settled (with the result for dependents), the launch call failed, or what the
+/// item waits for went away while it stood in line.
 enum Attempt {
     Settled(bool),
     LaunchFailed(String),
+    NotNow,
+}
+
+fn key(i: &ManagedItem) -> Key {
+    (i.group, i.order, i.id.clone())
 }
 
 impl Coordinator {
@@ -676,10 +739,10 @@ impl Coordinator {
             trigger: trigger.into(),
             ..Default::default()
         };
-        let slots = cfg.max_concurrency.max(1);
+        let slots = Slots { free: cfg.max_concurrency.max(1), ..Default::default() };
         Coordinator {
-            cfg, launcher, checker, base, base_instant, summary: Arc::new(Mutex::new(summary)),
-            ready: Arc::new((Mutex::new(HashMap::new()), Condvar::new())), slots: Arc::new((Mutex::new((slots, Default::default())), Condvar::new())),
+            cfg, launcher, checker, base_instant, summary: Arc::new(Mutex::new(summary)),
+            ready: Arc::new((Mutex::new(HashMap::new()), Condvar::new())), slots: Arc::new((Mutex::new(slots), Condvar::new())),
             cancel: Arc::new(AtomicBool::new(false)), poll_min: Duration::from_millis(500), poll_max: Duration::from_secs(2), on_event: None, recheck_config: true,
             retry_waits: vec![Duration::from_secs(2), Duration::from_secs(8)],
             windows_grace: Duration::from_secs(if trigger == "autostart" { 60 } else { 0 }),
@@ -690,7 +753,8 @@ impl Coordinator {
         let now = Local::now();
         let ev = Event {
             run_id: String::new(), item_id: it.id.clone(), item_name: it.name.clone(), at: now,
-            offset: ((now - self.base).num_milliseconds() as f64 / 1000.0 * 100.0).round() / 100.0, state: s, detail: detail.into(), pid,
+            // Not from the clock: Windows often sets it right after sign-in.
+            offset: (self.base_instant.elapsed().as_secs_f64() * 100.0).round() / 100.0, state: s, detail: detail.into(), pid,
         };
         let ev = {
             let mut sm = self.summary.lock().unwrap();
@@ -714,15 +778,17 @@ impl Coordinator {
     /// Wait for a launch slot; among waiting items the one with the smallest (group, order) goes first.
     /// Gives up (TimedOut / Cancelled) at the deadline or on cancel.
     fn take_slot(&self, it: &ManagedItem, deadline: Instant) -> bool {
-        let key = (it.group, it.order, it.id.clone());
+        let key = key(it);
         let (m, cv) = &*self.slots;
         let mut g = m.lock().unwrap();
-        g.1.insert(key.clone());
+        g.waiting.insert(key.clone());
+        g.coming.remove(&key);
+        cv.notify_all();
         loop {
             let now = Instant::now();
             let cancelled = self.cancel.load(Ordering::Relaxed);
             if now >= deadline || cancelled {
-                g.1.remove(&key);
+                g.waiting.remove(&key);
                 cv.notify_all();
                 drop(g);
                 if cancelled {
@@ -732,9 +798,9 @@ impl Coordinator {
                 }
                 return false;
             }
-            if g.0 > 0 && g.1.first() == Some(&key) {
-                g.0 -= 1;
-                g.1.remove(&key);
+            if g.free > 0 && g.waiting.first() == Some(&key) && g.coming.first().is_none_or(|c| *c > key) {
+                g.free -= 1;
+                g.waiting.remove(&key);
                 cv.notify_all();
                 return true;
             }
@@ -744,7 +810,14 @@ impl Coordinator {
 
     fn give_slot(&self) {
         let (m, cv) = &*self.slots;
-        m.lock().unwrap().0 += 1;
+        m.lock().unwrap().free += 1;
+        cv.notify_all();
+    }
+
+    /// Nobody has to hold back for this item any more: it has to wait itself, or is done.
+    fn step_aside(&self, it: &ManagedItem) {
+        let (m, cv) = &*self.slots;
+        m.lock().unwrap().coming.remove(&key(it));
         cv.notify_all();
     }
 
@@ -785,7 +858,12 @@ impl Coordinator {
     pub fn run(self: &Arc<Self>, only: Option<&[String]>) -> RunSummary {
         let only: Option<HashSet<String>> = only.map(|o| o.iter().cloned().collect());
         let mut items: Vec<ManagedItem> = self.cfg.items.iter().filter(|i| only.as_ref().map(|o| o.contains(&i.id)).unwrap_or(true)).cloned().collect();
-        items.sort_by_key(|i| (i.group, i.order));
+        items.sort_by_key(key);
+        for it in items.iter().filter(|i| i.enabled && !i.pending && i.depends_on.is_empty() && i.wait_for.is_empty()) {
+            if self.due(it, only.is_some()) <= Instant::now() {
+                self.slots.0.lock().unwrap().coming.insert(key(it));
+            }
+        }
         let mut handles = vec![];
         for it in items {
             if it.pending {
@@ -803,6 +881,7 @@ impl Coordinator {
             handles.push(std::thread::Builder::new().name(format!("item {}", it.name)).spawn(move || {
                 tasks::com_init();
                 let ok = me.run_item(&it, only.as_ref());
+                me.step_aside(&it);
                 me.set_ready(&it.id, ok);
             }).expect("spawn"));
         }
@@ -814,10 +893,15 @@ impl Coordinator {
         sm.clone()
     }
 
-    fn run_item(&self, it: &ManagedItem, only: Option<&HashSet<String>>) -> bool {
-        // 1. Delay counted from the base time, so slow items never push others back.
+    /// Counted from the base time, so slow items never push others back. An app picked by hand is wanted now.
+    fn due(&self, it: &ManagedItem, picked: bool) -> Instant {
         let group_delay = *self.cfg.group_delays.get(&it.group).unwrap_or(&0) as u64;
-        let due = self.base_instant + Duration::from_secs(group_delay + it.delay_seconds as u64);
+        self.base_instant + if picked { Duration::ZERO } else { Duration::from_secs(group_delay + it.delay_seconds as u64) }
+    }
+
+    fn run_item(&self, it: &ManagedItem, only: Option<&HashSet<String>>) -> bool {
+        // 1. Delay.
+        let due = self.due(it, only.is_some());
         if due > Instant::now() + Duration::from_millis(50) {
             self.emit(it, ItemState::WaitingDelay, format!("{:.0}s", (due - Instant::now()).as_secs_f64()), None);
             if !self.sleep_until(due) {
@@ -826,9 +910,11 @@ impl Coordinator {
             }
         }
         let timeout = Duration::from_secs(if it.timeout_seconds > 0 { it.timeout_seconds as u64 } else { 120 });
-        let deadline = Instant::now() + timeout;
 
-        // 2. Dependencies.
+        // 2. Dependencies. One that takes part in this run always settles, in its own time, so it is waited for
+        // without a limit. Only a loop could go on for ever.
+        let deadline = Instant::now() + timeout;
+        let endless = self.cfg.meets_loop(&it.id, &|i| i.enabled && only.is_none_or(|o| o.contains(&i.id)));
         for key in &it.depends_on {
             let Some(dep) = self.cfg.resolve(key) else {
                 self.emit(it, ItemState::Blocked, tf!("找不到依赖应用：{}", "Required app not found: {}", key), None);
@@ -859,26 +945,36 @@ impl Coordinator {
                     }
                     break;
                 }
-                let now = Instant::now();
-                if now >= deadline || self.cancel.load(Ordering::Relaxed) {
+                if self.cancel.load(Ordering::Relaxed) {
+                    drop(g);
+                    self.emit(it, ItemState::Cancelled, "", None);
+                    return false;
+                }
+                if endless && Instant::now() >= deadline {
                     drop(g);
                     self.emit(it, ItemState::TimedOut, tf!("等待依赖应用超时：{}", "Timed out waiting for: {}", dep.name), None);
                     return false;
                 }
-                g = cv.wait_timeout(g, (deadline - now).min(Duration::from_millis(250))).unwrap().0;
+                g = cv.wait_timeout(g, Duration::from_millis(250)).unwrap().0;
             }
         }
 
-        // 3. Conditions before launch.
+        // 3. Conditions before launch. The item's own time starts here.
+        let deadline = Instant::now() + timeout;
         if !it.wait_for.is_empty() && !self.wait_conditions(it, &it.wait_for, deadline, ItemState::WaitingCondition) {
             return false;
         }
+
+        let mut checked = Instant::now();
 
         // 4. Launch. Cheap early check first (no slot needed when it already runs) ...
         // (Always: an old "skip if running = off" setting is ignored, a second copy is never wanted.)
         {
             // "Cannot tell" right after logon is usually momentary: ask again a few times before giving up.
             let mut found = self.launcher.find_running(it);
+            if found.is_err() {
+                self.step_aside(it);
+            }
             for _ in 0..5 {
                 let next = Instant::now() + Duration::from_secs(1);
                 if found.is_ok() || next >= deadline || !self.sleep_until(next) {
@@ -889,6 +985,7 @@ impl Coordinator {
             // The program switched its Windows autostart on again before the last sign-out: Explorer is about
             // to start it, and knows nothing of our locks. Let it, and step in only when it does not.
             if matches!(found, Ok(None)) && !self.windows_grace.is_zero() && self.launcher.windows_starts(it) {
+                self.step_aside(it);
                 let now = Instant::now();
                 let until = now + self.windows_grace.min(deadline.saturating_duration_since(now) / 2);
                 self.emit(it, ItemState::WaitingCondition, t("其 Windows 启动项已重新启用，正在等待 Windows 启动", "Its Windows startup entry is on again; waiting for Windows to start it"), None);
@@ -902,6 +999,7 @@ impl Coordinator {
             }
             match found {
                 Ok(Some((pid, path))) => {
+                    self.step_aside(it);
                     self.emit(it, ItemState::AlreadyRunning, path, (pid != 0).then_some(pid));
                     return self.readiness(it, timeout);
                 }
@@ -916,8 +1014,14 @@ impl Coordinator {
         // Each attempt checks again under the lock that the program does not run.
         let mut waits = self.retry_waits.iter();
         loop {
-            match self.attempt(it, deadline, timeout) {
+            match self.attempt(it, deadline, timeout, checked) {
                 Attempt::Settled(ok) => return ok,
+                Attempt::NotNow => {
+                    if !self.wait_conditions(it, &it.wait_for, deadline, ItemState::WaitingCondition) {
+                        return false;
+                    }
+                    checked = Instant::now();
+                }
                 Attempt::LaunchFailed(e) => match waits.next() {
                     Some(w) if Instant::now() + *w < deadline => {
                         self.emit(it, ItemState::Launching, tf!("启动失败，将在 {:.0} 秒后重试：{}", "Couldn't start. Trying again in {:.0} s: {}", w.as_secs_f64(), e), None);
@@ -929,6 +1033,7 @@ impl Coordinator {
                         if !it.wait_for.is_empty() && !self.wait_conditions(it, &it.wait_for, deadline, ItemState::WaitingCondition) {
                             return false;
                         }
+                        checked = Instant::now();
                     }
                     _ => {
                         self.emit(it, ItemState::Failed, e, None);
@@ -939,8 +1044,9 @@ impl Coordinator {
         }
     }
 
-    fn attempt(&self, it: &ManagedItem, deadline: Instant, timeout: Duration) -> Attempt {
-        use Attempt::{LaunchFailed, Settled};
+    /// `checked`: when its start conditions held last.
+    fn attempt(&self, it: &ManagedItem, deadline: Instant, timeout: Duration, checked: Instant) -> Attempt {
+        use Attempt::{LaunchFailed, NotNow, Settled};
         // ... then a slot, handed out in (group, order) order ...
         if !self.take_slot(it, deadline) {
             return Settled(false);
@@ -978,6 +1084,12 @@ impl Coordinator {
                     return Settled(false);
                 }
             }
+        }
+        // It may have stood in line for a while: what it waits for must still hold.
+        if checked.elapsed() > Duration::from_secs(5) && it.wait_for.iter().any(|c| !self.checker.check(c, deadline.saturating_duration_since(Instant::now())).0) {
+            drop(lock);
+            self.give_slot();
+            return NotNow;
         }
         let cancelled = self.cancel.load(Ordering::Relaxed);
         if cancelled || Instant::now() >= deadline {
@@ -1035,7 +1147,7 @@ impl Coordinator {
                     self.emit(it, ItemState::TimedOut, tf!("条件不再满足：{}", "Condition no longer met: {}", c), None);
                     return false;
                 }
-                Some(_) => {}
+                Some(_) => _ = self.sleep_until((Instant::now() + self.poll_max).min(deadline)),
             }
         }
     }
@@ -1128,4 +1240,26 @@ pub fn recent_runs(n: usize) -> Vec<RunSummary> {
 pub fn autostart_marker() -> Option<std::path::PathBuf> {
     let logon = core::session::logon_time()?.format("%Y%m%d%H%M%S").to_string();
     Some(paths::sessions_dir().join(format!("auto-s{}-{}.done", core::session::current_id(), logon)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_loop_elsewhere_is_not_ours() {
+        let item = |id: &str, needs: &[&str]| {
+            let mut i = ManagedItem::new(id, Target { kind: TargetKind::Exe, path: "x.exe".into(), args: String::new(), work_dir: String::new(), ps_bypass: false, use_pwsh: false });
+            (i.id, i.depends_on) = (id.into(), needs.iter().map(|s| s.to_string()).collect());
+            i
+        };
+        let c = ManagedConfig { items: vec![item("a", &["b"]), item("b", &["a"]), item("c", &["d"]), item("d", &[]), item("e", &["a"])], ..Default::default() };
+        let all = |_: &ManagedItem| true;
+        let looped: Vec<_> = c.items.iter().filter(|i| c.in_loop(&i.id, &all)).map(|i| i.id.as_str()).collect();
+        assert_eq!(looped, ["a", "b"]);
+        let endless: Vec<_> = c.items.iter().filter(|i| c.meets_loop(&i.id, &all)).map(|i| i.id.as_str()).collect();
+        assert_eq!(endless, ["a", "b", "e"]);
+        // With "b" left out of the run, the loop is open.
+        assert!(!c.meets_loop("e", &|i| i.id != "b"));
+    }
 }

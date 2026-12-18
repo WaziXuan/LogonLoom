@@ -32,6 +32,8 @@ pub struct Finding {
 
 pub fn compare(scan: &ScanResult, update: bool) -> Vec<Finding> {
     let mut b: Baseline = core::load_json(&paths::baseline());
+    // Tasks that could not be read this time are still known, or all of them would be news the next time.
+    let unread = !scan.errors.is_empty();
     let first = b.created_at.is_none();
     let mut out = vec![];
     if !first {
@@ -40,20 +42,22 @@ pub fn compare(scan: &ScanResult, update: bool) -> Vec<Finding> {
                 continue;
             }
             match b.entries.get(&e.id) {
-                None => out.push(Finding { kind: "new", entry_id: e.id.clone(), text: tf!("“{}”已设置为登录时启动（{}）", "'{}' is set to start at sign-in ({})", e.name, e.source_label) }),
-                Some(fp) if *fp != e.fingerprint => out.push(Finding { kind: "changed", entry_id: e.id.clone(), text: tf!("“{}”的启动命令已更改", "The startup command of '{}' changed", e.name) }),
+                None => out.push(Finding { kind: "new", entry_id: e.id.clone(), text: tf!("“{}”已设置为登录时启动（{}）", "“{}” is set to start at sign-in ({})", e.name, e.source_label) }),
+                Some(fp) if *fp != e.fingerprint => out.push(Finding { kind: "changed", entry_id: e.id.clone(), text: tf!("“{}”的启动命令已更改", "The startup command of “{}” changed", e.name) }),
                 _ => {}
             }
         }
     }
     for e in scan.entries.iter().filter(|e| e.managed && e.state == NativeState::Enabled) {
-        out.push(Finding { kind: "reenabled", entry_id: e.id.clone(), text: tf!("“{}”由启动计划管理，但其 Windows 启动项已重新启用。", "'{}' is managed by the startup plan, but its Windows startup entry is on again.", e.name) });
+        out.push(Finding { kind: "reenabled", entry_id: e.id.clone(), text: tf!("“{}”由启动计划管理，但其 Windows 启动项已重新启用。", "“{}” is managed by the startup plan, but its Windows startup entry is on again.", e.name) });
     }
     if update || first {
         b.schema_version = 1;
         b.created_at.get_or_insert_with(Local::now);
-        b.entries = scan.entries.iter().map(|e| (e.id.clone(), e.fingerprint.clone())).collect();
-        b.names = scan.entries.iter().map(|e| (e.id.clone(), e.name.clone())).collect();
+        b.entries.retain(|id, _| unread && id.starts_with("task:"));
+        b.names.retain(|id, _| unread && id.starts_with("task:"));
+        b.entries.extend(scan.entries.iter().map(|e| (e.id.clone(), e.fingerprint.clone())));
+        b.names.extend(scan.entries.iter().map(|e| (e.id.clone(), e.name.clone())));
         let _ = core::save_json(&paths::baseline(), &b);
     }
     out
@@ -75,7 +79,10 @@ pub fn reclaim(scan: &ScanResult, cfg: &mut ManagedConfig) -> Vec<String> {
         if e.state != NativeState::Enabled || !e.can_toggle || e.needs_admin {
             continue;
         }
-        // Only when it still points at the program we took over.
+        // Only what was taken over: a command that changed since is the user's to look at.
+        if !o.command.is_empty() && o.command != e.raw_command {
+            continue;
+        }
         if it.target.kind == TargetKind::Exe {
             let p = split_command(&e.raw_command, &core::file_exists);
             if p.exe.map(|x| x.to_lowercase()) != Some(core::expand_env(&it.target.path).to_lowercase()) {
@@ -86,14 +93,14 @@ pub fn reclaim(scan: &ScanResult, cfg: &mut ManagedConfig) -> Vec<String> {
         // (A paused or released item must keep its Windows entry, or nobody would start it.)
         let Ok(_op) = crate::takeover::op_lock() else { continue };
         let ours = ManagedConfig::try_load().is_ok_and(|c| c.items.iter().any(|i| i.id == id && i.auto_reclaim && i.enabled && !i.pending));
-        if !ours || !changes::capture(e).is_ok_and(|s| s.is_enabled()) {
+        if !ours || crate::inventory::command_changed(e) || !changes::capture(e).is_ok_and(|s| s.is_enabled()) {
             continue;
         }
         let mut g = RECENT.lock().unwrap();
         let list = g.get_or_insert_with(HashMap::new).entry(id.clone()).or_default();
         list.retain(|t| t.elapsed() < Duration::from_secs(60));
         if list.len() >= 3 {
-            notes.push(tf!("“{}”多次重新启用其启动项，已停止自动禁用。", "'{}' keeps turning its startup entry back on. Automatic disabling has stopped.", it.name));
+            notes.push(tf!("“{}”多次重新启用其启动项，已停止自动禁用。", "“{}” keeps turning its startup entry back on. Automatic disabling has stopped.", it.name));
             paused.push(id.clone());
             if let Some(m) = cfg.items.iter_mut().find(|i| i.id == id) {
                 m.auto_reclaim = false;
@@ -104,7 +111,7 @@ pub fn reclaim(scan: &ScanResult, cfg: &mut ManagedConfig) -> Vec<String> {
         match changes::set_enabled(e, false, Action::AutoReclaim, Some(&id), t("自动禁用", "Auto-disable")) {
             Ok(_) => {
                 list.push(Instant::now());
-                notes.push(tf!("已自动禁用“{}”的 Windows 启动项。", "The Windows startup entry for '{}' was disabled automatically.", it.name));
+                notes.push(tf!("已自动禁用“{}”的 Windows 启动项。", "The Windows startup entry for “{}” was disabled automatically.", it.name));
             }
             Err(err) => notes.push(format!("{}: {err}", it.name)),
         }

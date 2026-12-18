@@ -2,7 +2,7 @@
 //! session and process helpers.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -233,18 +233,31 @@ pub fn append_jsonl<T: Serialize>(path: &Path, v: &T) -> std::io::Result<()> {
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     let mut line = serde_json::to_string(v)?;
     line.push('\n');
+    // A line cut short by a power failure must not take this one with it.
+    if !ends_with_newline(path) {
+        line.insert(0, '\n');
+    }
     f.write_all(line.as_bytes())?;
     f.sync_all()
 }
 
+fn ends_with_newline(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let last = || -> std::io::Result<u8> {
+        let mut f = File::open(path)?;
+        f.seek(SeekFrom::End(-1))?;
+        let mut b = [0u8];
+        f.read_exact(&mut b)?;
+        Ok(b[0])
+    };
+    // Empty or unreadable: nothing to separate from.
+    last().map_or(true, |b| b == b'\n')
+}
+
+/// Every line that can be read; a damaged one hides nothing but itself.
 pub fn read_jsonl<T: DeserializeOwned>(path: &Path) -> Vec<T> {
-    let Ok(f) = File::open(path) else { return vec![] };
-    BufReader::new(f)
-        .lines()
-        .map_while(Result::ok)
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str(&l).ok())
-        .collect()
+    let Ok(all) = fs::read(path) else { return vec![] };
+    all.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice(l).ok()).collect()
 }
 
 // ---------------------------------------------------------------- settings
@@ -431,8 +444,51 @@ pub mod session {
         Local::now() - chrono::Duration::milliseconds(up as i64)
     }
 
+    /// DOMAIN\user of this process, from its token: over SSH the environment names another domain.
     pub fn user_name() -> String {
-        format!("{}\\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default())
+        token_sid().and_then(|s| account_of(&s)).unwrap_or_else(|| format!("{}\\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default()))
+    }
+
+    pub fn token_sid() -> Option<Vec<u8>> {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::Security::{GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        unsafe {
+            let mut tok = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).ok()?;
+            // u64: aligned for the structure at its start.
+            let mut buf = [0u64; 64];
+            let mut n = 0;
+            let r = GetTokenInformation(tok, TokenUser, Some(buf.as_mut_ptr() as _), 512, &mut n);
+            let _ = CloseHandle(tok);
+            r.ok()?;
+            let sid = (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid;
+            Some(std::slice::from_raw_parts(sid.0 as *const u8, GetLengthSid(sid) as usize).to_vec())
+        }
+    }
+
+    fn account_of(sid: &[u8]) -> Option<String> {
+        use windows::Win32::Security::{LookupAccountSidW, PSID, SID_NAME_USE};
+        use windows::core::{PCWSTR, PWSTR};
+        let (mut name, mut dom) = ([0u16; 256], [0u16; 256]);
+        let (mut n, mut d, mut kind) = (256u32, 256u32, SID_NAME_USE::default());
+        unsafe { LookupAccountSidW(PCWSTR::null(), PSID(sid.as_ptr() as _), Some(PWSTR(name.as_mut_ptr())), &mut n, Some(PWSTR(dom.as_mut_ptr())), &mut d, &mut kind) }.ok()?;
+        Some(format!("{}\\{}", from_wide(&dom), from_wide(&name)))
+    }
+
+    /// The account a task names ("user", "PC\user"); None when Windows cannot tell.
+    pub fn sid_of(account: &str) -> Option<Vec<u8>> {
+        use windows::Win32::Security::{GetLengthSid, LookupAccountNameW, PSID, SID_NAME_USE};
+        use windows::core::{PCWSTR, PWSTR};
+        let w = wide(account);
+        let mut sid = [0u64; 16];
+        let mut dom = [0u16; 256];
+        let (mut n, mut d, mut kind) = (128u32, 256u32, SID_NAME_USE::default());
+        let p = PSID(sid.as_mut_ptr() as _);
+        unsafe {
+            LookupAccountNameW(PCWSTR::null(), PCWSTR(w.as_ptr()), Some(p), &mut n, Some(PWSTR(dom.as_mut_ptr())), &mut d, &mut kind).ok()?;
+            Some(std::slice::from_raw_parts(sid.as_ptr() as *const u8, GetLengthSid(p) as usize).to_vec())
+        }
     }
 }
 
@@ -538,7 +594,7 @@ pub mod procs {
         if m.is_empty() {
             return Ok(None);
         }
-        let is_path = m.contains('\\');
+        let is_path = m.contains(['\\', '/']);
         let want_path = normalize(&m);
         // From the long form, so an 8.3 file name still finds the process.
         let want_name = Path::new(if is_path { &want_path } else { &m }).file_name().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -599,10 +655,51 @@ pub fn disk_build_id() -> String {
     format!("{t:x}-{:x}", m.map(|m| m.len()).unwrap_or(0))
 }
 
+/// Say "at work" for as long as this process lives; others look with `tray::lock_held`.
+pub fn hold(name: &str) {
+    use windows::Win32::System::Threading::CreateMutexW;
+    let w = wide(&own_name(&format!("Local\\LogonLoom.{name}")));
+    // HANDLE has no Drop: it is closed when the process ends.
+    let _ = unsafe { CreateMutexW(None, false, windows::core::PCWSTR(w.as_ptr())) };
+}
+
 /// Attach to the parent console (for CLI modes of a GUI-subsystem exe).
 pub fn attach_console() {
     unsafe {
         let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_damaged_line_hides_nothing_else() {
+        let f = std::env::temp_dir().join(format!("LogonLoom-jsonl-{}.jsonl", std::process::id()));
+        // A line cut short in the middle of a character, as a power cut leaves it.
+        fs::write(&f, b"1\n\"\xe4\xbd\n2\n\"half").unwrap();
+        append_jsonl(&f, &3).unwrap();
+        append_jsonl(&f, &4).unwrap();
+        let v: Vec<i32> = read_jsonl(&f);
+        fs::remove_file(&f).unwrap();
+        assert_eq!(v, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn this_user() {
+        let (sid, name) = (session::token_sid().unwrap(), session::user_name());
+        assert_eq!(session::sid_of(&name), Some(sid), "{name}");
+        assert_eq!(session::sid_of("no such account"), None);
+    }
+
+    #[test]
+    fn a_path_with_slashes_is_a_path() {
+        // Another program of the same name does not count.
+        let me = std::env::current_exe().unwrap();
+        let name = me.file_name().unwrap().to_string_lossy().to_string();
+        assert!(procs::find_running(&me.to_string_lossy().replace('\\', "/")).is_some());
+        assert!(procs::find_running(&format!("C:/Nowhere/{name}")).is_none());
     }
 }
 

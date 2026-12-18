@@ -255,6 +255,8 @@ pub fn write(entry_id: &str, name: &str, source: &str, action: Action, before: S
             core::log(format!("change {:?} {} {} -> {}", action, entry_id, before.describe(), after.describe()));
             Ok(rec)
         }
+        // It may still happen: the record stays open, and `recover_pending` closes it by what Windows says.
+        Err(err) if err == crate::elevate::unfinished() => Err(err),
         Err(err) => {
             if err == crate::elevate::cancelled() {
                 rec.status = Status::Cancelled;
@@ -328,6 +330,20 @@ pub fn undo(op_id: &str) -> Result<String, String> {
     }
     // Serialised with take-over, release and auto-reclaim.
     let _op = crate::takeover::op_lock()?;
+    let plan = crate::orchestrate::ManagedConfig::try_load()?;
+    let item = plan.items.iter().find(|i| i.origin.as_ref().is_some_and(|o| o.entry_id == rec.entry_id));
+    // It became a custom app since: its Windows entry was gone, and nobody else would start it.
+    if rec.action == Action::AutoReclaim && item.is_none() && plan.items.iter().any(|i| Some(i.id.as_str()) == rec.managed_item.as_deref()) {
+        return Err(t("此应用现为自定义应用，由 LogonLoom 启动，因此未执行撤销。", "This is now a custom app that LogonLoom starts, so this wasn't undone.").into());
+    }
+    if let Some(o) = item.and_then(|i| i.origin.as_ref()) {
+        if rec.action != Action::AutoReclaim {
+            return Err(t("此应用现由启动计划管理。请在启动计划中使用“还原”。", "This app is now managed by the startup plan. Use Restore there.").into());
+        }
+        if crate::inventory::entry_exists(&o.entry_id, &o.location, &o.value_name) == Some(false) {
+            return Err(t("原有的 Windows 启动项已不存在，因此未执行撤销。此应用仍由 LogonLoom 启动。", "The original Windows startup entry no longer exists, so this wasn't undone. LogonLoom still starts the app.").into());
+        }
+    }
     let now = read_like(&rec.after)?;
     let verdict = judge(&rec.before, &rec.after, &now);
     // Undoing an auto-reclaim hands starting back to Windows, so LogonLoom must stop starting the item
@@ -361,14 +377,31 @@ pub fn undo(op_id: &str) -> Result<String, String> {
     }
 }
 
+/// Is a change of this item perhaps still going on: an approved helper that answered too late? It does not
+/// outlive the PC, and not its three minutes.
+pub fn in_flight(managed_item: &str) -> bool {
+    let since = (Local::now() - chrono::Duration::minutes(3)).max(core::session::boot_time());
+    history().iter().any(|r| r.status == Status::Pending && r.managed_item.as_deref() == Some(managed_item) && r.at > since)
+}
+
 /// After a crash: any record whose last state is Pending is checked against the registry.
 /// `older_than`: leave alone what may still be in progress (a permission prompt can stay open for minutes).
 pub fn recover_pending(older_than: chrono::Duration) -> Vec<String> {
     let mut notes = vec![];
     for r in history().into_iter().filter(|r| r.status == Status::Pending && Local::now() - r.at > older_than) {
-        let Ok(now) = read_like(&r.after) else { continue };
         let mut fixed = r.clone();
         fixed.at = Local::now();
+        let now = match read_like(&r.after) {
+            Ok(now) => now,
+            // After a day it is not a passing trouble: what it was about (a task, a service) is gone.
+            Err(e) if Local::now() - r.at > chrono::Duration::days(1) => {
+                fixed.status = Status::Failed;
+                fixed.error = e;
+                let _ = core::append_jsonl(&paths::changes(), &fixed);
+                continue;
+            }
+            Err(_) => continue,
+        };
         if now.same(&r.after) {
             fixed.status = Status::Completed;
             fixed.note = t("LogonLoom 意外退出后，已确认更改生效", "Confirmed after an unexpected exit").into();

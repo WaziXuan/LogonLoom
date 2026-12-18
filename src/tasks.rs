@@ -232,7 +232,7 @@ pub fn write_refused(path: &str) -> bool {
 
 /// Is an instance running now? Err = could not tell.
 pub fn is_running(path: &str) -> Result<bool, String> {
-    unsafe { get(path).and_then(|t| t.State()).map(|s| s == TASK_STATE_RUNNING).map_err(|e| e.to_string()) }
+    unsafe { get(path).and_then(|t| t.State()).map(|s| s == TASK_STATE_RUNNING || s == TASK_STATE_QUEUED).map_err(|e| e.to_string()) }
 }
 
 /// Run a task only when that cannot stop or duplicate a running instance:
@@ -244,7 +244,7 @@ pub fn run_safely(path: &str) -> Result<(), String> {
         if policy == TASK_INSTANCES_STOP_EXISTING {
             return Err(crate::core::t("此计划任务设置为“停止现有实例”，可能会重启正在运行的应用，因此未运行。请将任务的“如果此任务已经运行，以下规则适用”改为“请勿启动新实例”。", "This task is set to stop the existing instance, which could restart a running app, so it wasn't run. Set the task's rule to Do not start a new instance.").into());
         }
-        if task.State().map_err(|e| e.to_string())? == TASK_STATE_RUNNING {
+        if matches!(task.State().map_err(|e| e.to_string())?, TASK_STATE_RUNNING | TASK_STATE_QUEUED) {
             return Err(crate::core::t("此计划任务正在运行", "The task is already running").into());
         }
         task.Run(&VARIANT::default()).map_err(|e| e.to_string())?;

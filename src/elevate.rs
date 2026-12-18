@@ -33,6 +33,40 @@ pub fn cancelled() -> &'static str {
     t("已取消，未进行更改。", "Canceled. Nothing was changed.")
 }
 
+/// The helper still runs: whether the change will be made is not known yet.
+pub fn unfinished() -> &'static str {
+    t("更改未在预期时间内完成。请刷新以查看当前状态。", "The change is taking too long. Refresh to see the current state.")
+}
+
+/// Started "as administrator" by a user who normally is not one? Then everything it starts would be too.
+/// (With UAC turned off, or as the built-in administrator, there is nothing else to be.)
+pub fn raised() -> bool {
+    elevation_type() == windows::Win32::Security::TokenElevationTypeFull
+}
+
+/// Does Windows give this user two tokens, so that "highest privileges" means administrator?
+pub fn splits_token() -> bool {
+    use windows::Win32::Security::{TokenElevationTypeFull, TokenElevationTypeLimited};
+    [TokenElevationTypeFull, TokenElevationTypeLimited].contains(&elevation_type())
+}
+
+fn elevation_type() -> windows::Win32::Security::TOKEN_ELEVATION_TYPE {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TokenElevationType, TokenElevationTypeDefault, TOKEN_ELEVATION_TYPE, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut tok = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).is_err() {
+            return TokenElevationTypeDefault;
+        }
+        let mut e = TOKEN_ELEVATION_TYPE::default();
+        let mut n = 0;
+        let ok = GetTokenInformation(tok, TokenElevationType, Some(&mut e as *mut _ as _), std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32, &mut n).is_ok();
+        let _ = CloseHandle(tok);
+        if ok { e } else { TokenElevationTypeDefault }
+    }
+}
+
 pub fn is_elevated() -> bool {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
@@ -184,7 +218,7 @@ fn run_helper(arg: &str) -> Result<i32, String> {
                 let _ = CloseHandle(i.hProcess);
                 match got {
                     // Never killed: it may be in the middle of its one write. The caller reads the live value.
-                    _ if !done => Err(t("更改未在预期时间内完成。请刷新以查看当前状态。", "The change is taking too long. Refresh to see the current state.").into()),
+                    _ if !done => Err(unfinished().into()),
                     Ok(()) => Ok(code as i32),
                     Err(e) => Err(e.message()),
                 }

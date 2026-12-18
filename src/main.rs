@@ -79,6 +79,8 @@ fn main() {
             core::attach_console();
             let run_id = args[1..].iter().find_map(|a| a.strip_prefix("--run-id=")).map(str::to_string);
             let only: Vec<String> = args[1..].iter().filter(|a| !a.starts_with("--run-id=")).cloned().collect();
+            // An automatic update waits until this is done.
+            core::hold("Runner");
             match launch_now(if only.is_empty() { None } else { Some(only) }, run_id) {
                 Ok(s) if s.last.values().any(|x| x.is_bad()) => 2,
                 Ok(_) => 0,
@@ -278,6 +280,9 @@ fn cli_take(a: &[String]) -> Result<(), String> {
 
 /// Manual start, base = now. Used by the CLI and by the tray menu.
 pub fn launch_now(only: Option<Vec<String>>, run_id: Option<String>) -> Result<orchestrate::RunSummary, String> {
+    if elevate::raised() {
+        return Err(tray::raised_text().into());
+    }
     let m = orchestrate::ManagedConfig::try_load()?;
     let ids: Option<Vec<String>> = match only {
         None => None,

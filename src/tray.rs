@@ -28,7 +28,11 @@ const ID_UPDATE: usize = 5;
 const ID_EXIT: usize = 9;
 
 static HWND_RAW: AtomicIsize = AtomicIsize::new(0);
-static BALLOON: Mutex<Option<(String, String)>> = Mutex::new(None);
+/// Notices waiting to be shown: title, text, what a click on it opens.
+static NOTES: Mutex<std::collections::VecDeque<(String, String, usize)>> = Mutex::new(std::collections::VecDeque::new());
+/// How long one notice stays before the next takes its place.
+const NOTE_TIME: Duration = Duration::from_secs(8);
+static NOTE_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static TIP: Mutex<String> = Mutex::new(String::new());
 static TASKBAR_CREATED: AtomicIsize = AtomicIsize::new(0);
 
@@ -86,8 +90,11 @@ fn lock_held(name: &str) -> bool {
 /// For the window, on the user's click: ask the tray to leave (it finishes a run first) and start the build on disk,
 /// which may be newer than the window asking.
 pub fn restart_tray() -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
+    let mut before = None;
     if let Some((h, _)) = find_tray() {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        before = crate::update::own_file(pid);
         unsafe { PostMessageW(Some(h), WM_COMMAND, WPARAM(ID_EXIT), LPARAM(0)) }.map_err(|e| e.to_string())?;
         let until = Instant::now() + Duration::from_secs(180);
         // Its lock, not its window: the window goes first while a run may still be finishing.
@@ -99,13 +106,14 @@ pub fn restart_tray() -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    std::process::Command::new(paths::exe()).arg("--tray").creation_flags(0x0800_0000).spawn().map(|_| ()).map_err(|e| e.to_string())?;
-    // Its window appears within a moment; report success only then.
-    for _ in 0..50 {
-        if find_tray().is_some() && !is_outdated() {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(200));
+    if start_tray() {
+        return Ok(());
+    }
+    // The version the window runs did work: better that one than none at the next sign-in.
+    match crate::update::back_to_own(before) {
+        Ok(true) if start_tray() => return Err(t("新版本无法启动，已恢复到之前的版本。", "The new version couldn't start, so the previous version was restored.").into()),
+        Ok(_) => {}
+        Err(e) => core::log(format!("update: cannot go back: {e}")),
     }
     Err(t("无法重启后台程序。请从“开始”菜单打开 LogonLoom。", "Couldn't restart the background app. Open LogonLoom from the Start menu.").into())
 }
@@ -115,7 +123,7 @@ static HAND_OFF: Mutex<Option<crate::update::Swapped>> = Mutex::new(None);
 
 /// No window is open and no program is being started: a restart goes unnoticed.
 fn idle() -> bool {
-    !lock_held("UI") && !running() && core::NamedLock::acquire("AutostartRun", Duration::from_millis(0)).is_ok()
+    !lock_held("UI") && !lock_held("Runner") && !running() && core::NamedLock::acquire("AutostartRun", Duration::from_millis(0)).is_ok()
 }
 
 /// The last thing this tray does: start the new version and see it stand, or go back to the old one.
@@ -150,7 +158,8 @@ fn start_tray() -> bool {
                 return true;
             }
         }
-        if !matches!(c.try_wait(), Ok(None)) {
+        // It leaves at once when another tray (the user's, the logon task's) came first: then that one counts.
+        if !matches!(c.try_wait(), Ok(None)) && !tray_lock_held() {
             break;
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -161,9 +170,9 @@ fn start_tray() -> bool {
 }
 
 /// Let the tray of this session show the message (a logon run done by a second process has no tray icon).
-fn hand_over(title: &str, text: &str) -> bool {
+fn hand_over(title: &str, text: &str, go: usize) -> bool {
     use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-    let w: Vec<u16> = format!("{title}\0{text}").encode_utf16().collect();
+    let w: Vec<u16> = format!("{title}\0{text}\0{go}").encode_utf16().collect();
     let cd = COPYDATASTRUCT { dwData: COPY_NOTE, cbData: (w.len() * 2) as u32, lpData: w.as_ptr() as *mut _ };
     for _ in 0..20 {
         if let Some((h, _)) = find_tray() {
@@ -178,16 +187,20 @@ fn hand_over(title: &str, text: &str) -> bool {
 
 /// Show a balloon notification from any thread.
 pub fn notify(title: &str, text: &str) {
-    NOTE_GO.store(0, Ordering::SeqCst);
+    notify_at(title, text, 0);
+}
+
+/// `go`: what a click on it shows, a place in the window (`ui::GO_…`); 0 = just the window.
+fn notify_at(title: &str, text: &str, go: usize) {
     if HWND_RAW.load(Ordering::SeqCst) == 0 {
-        if !hand_over(title, text) {
+        if !hand_over(title, text, go) {
             // No tray that can show it: a plain message box is better than silence.
             let (a, b) = (core::wide(title), core::wide(text));
             unsafe { MessageBoxW(None, PCWSTR(b.as_ptr()), PCWSTR(a.as_ptr()), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND) };
         }
         return;
     }
-    *BALLOON.lock().unwrap() = Some((title.to_string(), text.to_string()));
+    NOTES.lock().unwrap().push_back((title.to_string(), text.to_string(), go));
     unsafe {
         let _ = PostMessageW(Some(hwnd()), WM_BALLOON, WPARAM(0), LPARAM(0));
     }
@@ -207,7 +220,7 @@ pub fn spawn_ui() {
     open_window(0);
 }
 
-/// What clicking the last notification shows: a place in the window (`ui::GO_…`), 0 = just the window.
+/// What clicking the notification on screen shows.
 static NOTE_GO: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn open_window(go: usize) {
@@ -246,12 +259,15 @@ pub fn run(autostart: bool) -> i32 {
             }
         };
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            // Or a restarted tray would take this process for the tray.
+            let _ = windows::Win32::Foundation::CloseHandle(m);
             if autostart {
                 // A tray opened earlier does not replace the logon run: do it here, then leave.
                 // (Handing it over could get lost while that tray is still starting.)
                 core::log("autostart: a tray already runs; doing the logon run here");
                 autostart_run();
-            } else {
+            } else if std::env::args().len() <= 1 {
+                // The user opened LogonLoom. (`--tray` is a restart that came second: nothing to show.)
                 spawn_ui();
             }
             return 0;
@@ -282,12 +298,10 @@ pub fn run(autostart: bool) -> i32 {
     std::thread::spawn(|| {
         crate::update::clean_up();
         if let Some(v) = crate::update::take_quiet() {
-            notify(&crate::tf!("LogonLoom 已更新到 {}", "LogonLoom was updated to {}", v), t("已自动安装新版本，你的设置保持不变。", "The new version was installed automatically. Your settings are unchanged."));
-            NOTE_GO.store(crate::ui::GO_UPDATE, Ordering::SeqCst);
+            notify_at(&crate::tf!("LogonLoom 已更新到 {}", "LogonLoom was updated to {}", v), t("已自动安装新版本，你的设置保持不变。", "The new version was installed automatically. Your settings are unchanged."), crate::ui::GO_UPDATE);
         }
         let tell = |r: &crate::update::Release| {
-            notify(&crate::tf!("LogonLoom {} 可用", "LogonLoom {} is available", r.version), t("选择此通知可查看新增内容并更新。", "Select this notification to see what's new and update."));
-            NOTE_GO.store(crate::ui::GO_UPDATE, Ordering::SeqCst);
+            notify_at(&crate::tf!("LogonLoom {} 可用", "LogonLoom {} is available", r.version), t("选择此通知可查看新增内容并更新。", "Select this notification to see what's new and update."), crate::ui::GO_UPDATE);
         };
         crate::update::watch(tell, idle, |u| {
             *HAND_OFF.lock().unwrap() = Some(u);
@@ -351,8 +365,12 @@ fn create_demo_window() -> windows::core::Result<()> {
 
 fn autostart_run() {
     tasks_com();
-    // One logon run at a time in this session.
-    let Ok(_running) = core::NamedLock::acquire("AutostartRun", Duration::from_millis(0)) else {
+    if crate::elevate::raised() {
+        core::log("autostart: started as administrator; nothing is launched");
+        return notify(t("无法运行启动计划", "Couldn't run the startup plan"), raised_text());
+    }
+    // One logon run at a time in this session. (`idle` holds this for a moment when it looks.)
+    let Ok(_running) = core::NamedLock::acquire("AutostartRun", Duration::from_secs(2)) else {
         core::log("autostart: a logon run is already in progress");
         return;
     };
@@ -389,11 +407,15 @@ fn autostart_run() {
     }
 }
 
+/// Why nothing is started from a LogonLoom that runs as administrator.
+pub fn raised_text() -> &'static str {
+    t("LogonLoom 正以管理员身份运行，由它启动的应用也会获得管理员权限。请以普通方式打开 LogonLoom。", "LogonLoom is running as administrator, so apps it starts would be too. Open LogonLoom normally.")
+}
+
 pub fn report_run(s: &orchestrate::RunSummary) {
-    let bad: Vec<String> = s.events.iter().filter(|e| e.state.is_bad()).map(|e| format!("{}：{} {}", e.item_name, e.state.label(), e.detail)).collect();
+    let bad: Vec<String> = s.events.iter().filter(|e| e.state.is_bad()).map(|e| crate::tf!("{}：{} {}", "{}: {} {}", e.item_name, e.state.label(), e.detail)).collect();
     if !bad.is_empty() {
-        notify(t("部分应用未能启动", "Some apps couldn't start"), &bad.join("\n"));
-        NOTE_GO.store(crate::ui::GO_TIMELINE, Ordering::SeqCst);
+        notify_at(t("部分应用未能启动", "Some apps couldn't start"), &bad.join("\n"), crate::ui::GO_TIMELINE);
     }
     let done = s.last.values().filter(|x| matches!(x, orchestrate::ItemState::Started | orchestrate::ItemState::Ready | orchestrate::ItemState::AlreadyRunning)).count();
     set_tip(format!("LogonLoom — {}", crate::tf!("已启动 {} 个应用，{} 个失败", "{} apps started, {} failed", done, bad.len())));
@@ -424,21 +446,29 @@ fn monitor() {
     }
 }
 
+static TOLD: Mutex<Vec<String>> = Mutex::new(vec![]);
+
 /// `asked`: the user wants to know now, whatever the notification setting. Returns whether there was news.
 pub fn check_once(asked: bool) -> bool {
     let cfg = AppConfig::load();
     core::set_english(cfg.english);
+    // What a permission prompt left open.
+    for n in changes::recover_pending(chrono::Duration::minutes(3)) {
+        core::log(format!("recovered: {n}"));
+    }
+    let mut notes = crate::takeover::recover();
     let r = crate::scan_now(false);
     let mut m = ManagedConfig::load();
-    let mut notes = watch::reclaim(&r, &mut m);
+    notes.extend(watch::reclaim(&r, &mut m));
     let r = if notes.is_empty() { r } else { crate::scan_now(false) };
     let findings = watch::compare(&r, true);
-    if cfg.notify_new_entries || asked {
-        notes.extend(findings.into_iter().map(|f| f.text));
-    }
-    if let Some(p) = crate::takeover::self_task_problem() {
-        notes.push(p);
-    }
+    let (mut lasting, news): (Vec<_>, Vec<_>) = findings.into_iter().filter(|_| cfg.notify_new_entries || asked).partition(|f| f.kind == "reenabled");
+    notes.extend(news.into_iter().map(|f| f.text));
+    let mut lasting: Vec<String> = lasting.drain(..).map(|f| f.text).collect();
+    lasting.extend(crate::takeover::self_task_problem());
+    // A state that lasts is said once, not at every look; again only after it was gone.
+    let told = std::mem::replace(&mut *TOLD.lock().unwrap(), lasting.clone());
+    notes.extend(lasting.into_iter().filter(|p| asked || !told.contains(p)));
     let news = !notes.is_empty();
     if news {
         notes.truncate(6);
@@ -467,11 +497,18 @@ fn create_window() -> windows::core::Result<()> {
 }
 
 fn icon() -> HICON {
+    // Kept: Explorer asks again whenever it restarts.
+    static ONE: AtomicIsize = AtomicIsize::new(0);
+    let one = ONE.load(Ordering::SeqCst);
+    if one != 0 {
+        return HICON(one as _);
+    }
     unsafe {
         // Our icon at the exact tray size (a scaled 32 px one looks blurry), else the stock icon.
         if let Ok(h) = GetModuleHandleW(None) {
             let (w, hh) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
             if let Ok(i) = LoadImageW(Some(h.into()), PCWSTR(1 as _), IMAGE_ICON, w, hh, LR_DEFAULTCOLOR) {
+                ONE.store(i.0 as isize, Ordering::SeqCst);
                 return HICON(i.0);
             }
         }
@@ -512,8 +549,13 @@ fn remove_icon() {
 fn follow_app_theme() {
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
     use windows::core::{w, PCSTR};
+    static UX: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
     unsafe {
-        let Ok(ux) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
+        let ux = *UX.get_or_init(|| LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).map_or(0, |h| h.0 as isize));
+        if ux == 0 {
+            return;
+        }
+        let ux = windows::Win32::Foundation::HMODULE(ux as _);
         if let (Some(set), Some(flush)) = (GetProcAddress(ux, PCSTR(135 as _)), GetProcAddress(ux, PCSTR(136 as _))) {
             const ALLOW_DARK: i32 = 1;
             let set: extern "system" fn(i32) -> i32 = std::mem::transmute(set);
@@ -654,16 +696,32 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let b = std::slice::from_raw_parts(cd.lpData as *const u8, cd.cbData as usize);
                 let w: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
                 let s = String::from_utf16_lossy(&w);
-                let (title, text) = s.split_once('\0').unwrap_or(("LogonLoom", &s));
-                notify(title, text);
+                let p: Vec<&str> = s.split('\0').collect();
+                match p[..] {
+                    [title, text, go] => notify_at(title, text, go.parse().unwrap_or(0)),
+                    [title, text] => notify(title, text),
+                    _ => notify("LogonLoom", &s),
+                }
                 LRESULT(1)
             }
-            WM_BALLOON => {
-                if let Some((title, text)) = BALLOON.lock().unwrap().take() {
+            WM_BALLOON | WM_TIMER => {
+                let _ = KillTimer(Some(h), 1);
+                // The one on screen stays a moment; a second would simply push it away.
+                let mut at = NOTE_AT.lock().unwrap();
+                let left = at.map_or(Duration::ZERO, |t| NOTE_TIME.saturating_sub(t.elapsed()));
+                let mut notes = NOTES.lock().unwrap();
+                if !left.is_zero() && !notes.is_empty() {
+                    SetTimer(Some(h), 1, left.as_millis() as u32 + 50, None);
+                } else if let Some((title, text, go)) = notes.pop_front() {
+                    *at = Some(Instant::now());
+                    if !notes.is_empty() {
+                        SetTimer(Some(h), 1, NOTE_TIME.as_millis() as u32 + 50, None);
+                    }
+                    NOTE_GO.store(go, Ordering::SeqCst);
                     let mut d = nid();
                     d.uFlags = NIF_INFO;
                     // News of an update can wait until a game or a presentation is over.
-                    d.dwInfoFlags = if NOTE_GO.load(Ordering::SeqCst) == crate::ui::GO_UPDATE { NIIF_INFO | NIIF_RESPECT_QUIET_TIME } else { NIIF_INFO };
+                    d.dwInfoFlags = if go == crate::ui::GO_UPDATE { NIIF_INFO | NIIF_RESPECT_QUIET_TIME } else { NIIF_INFO };
                     copy_into(&mut d.szInfoTitle, &title);
                     copy_into(&mut d.szInfo, &text);
                     let _ = Shell_NotifyIconW(NIM_MODIFY, &d);

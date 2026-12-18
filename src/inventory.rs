@@ -205,7 +205,9 @@ pub mod facts {
 
     /// (company name from version info, signature label). Signature check only when `verify`.
     pub fn get(path: &str, verify: bool) -> (String, String) {
-        let key = format!("{}|{verify}", path.to_lowercase());
+        // With its size and time: an update puts another file at the same path.
+        let m = std::fs::metadata(path).ok();
+        let key = format!("{}|{verify}|{:?}", path.to_lowercase(), m.map(|m| (m.len(), m.modified().ok())));
         if let Some(v) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
             return v.clone();
         }
@@ -362,13 +364,7 @@ fn scan_run(r: &mut ScanResult) {
         let Ok(k) = hkey(machine).open_subkey_with_flags(path, KEY_READ | view) else { continue };
         let view_tag = if view == KEY_WOW64_32KEY { "32" } else { "64" };
         for (name, val) in k.enum_values().filter_map(Result::ok) {
-            let raw = match val.vtype {
-                REG_SZ | REG_EXPAND_SZ => {
-                    let s: String = String::from_utf16_lossy(&val.bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>());
-                    s.trim_end_matches('\0').to_string()
-                }
-                _ => continue,
-            };
+            let Some(raw) = run_text(&val) else { continue };
             let hive = if machine { "hklm" } else { "hkcu" };
             let kind = if once { SourceKind::RunOnce } else { SourceKind::Run };
             let id = format!("{}:{hive}:{view_tag}:{}", if once { "runonce" } else { "run" }, name.to_lowercase());
@@ -407,6 +403,33 @@ pub fn entry_exists(entry_id: &str, location: &str, value_name: &str) -> Option<
     found(hkey(hive == "HKLM").open_subkey_with_flags(path, KEY_READ | view).and_then(|k| k.get_raw_value(value_name).map(|_| ())))
 }
 
+/// What the entry says right now, as `raw_command` has it. None = cannot tell / other kinds.
+pub fn command_now(e: &StartupEntry) -> Option<String> {
+    match e.kind {
+        SourceKind::StartupFolder if e.location.to_lowercase().ends_with(".lnk") => read_shortcut(&e.location).map(|l| link_command(&l)),
+        SourceKind::Run => {
+            let view = if e.id.split(':').nth(2) == Some("32") { KEY_WOW64_32KEY } else { KEY_WOW64_64KEY };
+            let k = hkey(e.machine).open_subkey_with_flags(e.location.split_once('\\')?.1, KEY_READ | view).ok()?;
+            run_text(&k.get_raw_value(&e.value_name).ok()?)
+        }
+        _ => None,
+    }
+}
+
+/// Certainly, or perhaps: a command that can be read for this kind of entry but not now counts as changed.
+pub fn command_changed(e: &StartupEntry) -> bool {
+    let readable = e.kind == SourceKind::Run || (e.kind == SourceKind::StartupFolder && e.location.to_lowercase().ends_with(".lnk"));
+    readable && command_now(e).as_deref() != Some(e.raw_command.as_str())
+}
+
+fn run_text(val: &winreg::RegValue) -> Option<String> {
+    matches!(val.vtype, REG_SZ | REG_EXPAND_SZ).then(|| String::from_utf16_lossy(&val.bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).trim_end_matches('\0').to_string())
+}
+
+fn link_command(li: &LinkInfo) -> String {
+    format!("{} {}", core::quote(&li.target), li.args).trim().to_string()
+}
+
 fn scan_folders(r: &mut ScanResult) {
     let user = known_folder(true);
     let common = known_folder(false);
@@ -426,7 +449,7 @@ fn scan_folders(r: &mut ScanResult) {
             let mut e = StartupEntry::new(SourceKind::StartupFolder, machine, id, ps.clone(), fname.clone(), name, ps.clone(), label.into());
             if fname.to_lowercase().ends_with(".lnk") {
                 if let Some(li) = read_shortcut(&ps) {
-                    e.raw_command = format!("{} {}", core::quote(&li.target), li.args).trim().to_string();
+                    e.raw_command = link_command(&li);
                     e.exe = if li.target.is_empty() { None } else { Some(li.target) };
                     e.args = li.args;
                     e.work_dir = li.work_dir;
@@ -788,7 +811,7 @@ fn finish(e: &mut StartupEntry, opt: &ScanOptions) {
         SourceKind::Run | SourceKind::StartupFolder => {
             e.can_toggle = true;
             e.needs_admin = e.machine;
-            e.can_take_over = e.exe.is_some() || e.kind == SourceKind::StartupFolder;
+            e.can_take_over = e.exe.as_deref().map_or(e.kind == SourceKind::StartupFolder, crate::takeover::startable);
         }
         SourceKind::Task => {
             e.can_toggle = !e.location.to_lowercase().starts_with(r"\microsoft\");

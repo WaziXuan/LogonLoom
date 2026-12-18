@@ -240,6 +240,34 @@ fn orchestrate(t: &mut T) {
     t.check("half-finished take-over is never launched", at("half-taken").is_none(), at("half-taken"));
     t.check("concurrency limit 2", fl.peak.load(Ordering::SeqCst) <= 2, fl.peak.load(Ordering::SeqCst));
     t.check("whole run under 4s", start.elapsed() < Duration::from_secs(4), start.elapsed());
+    slow_dependencies(t);
+}
+
+/// What an app waits for may take longer than the app's own time limit.
+fn slow_dependencies(t: &mut T) {
+    let run = |items: Vec<ManagedItem>, only: Option<&[String]>| {
+        let mut cfg = ManagedConfig::default();
+        cfg.items = items;
+        let fl = Arc::new(FakeLauncher { log: Mutex::new(vec![]), fail: vec![], running: vec![], polls: AtomicUsize::new(0), active: AtomicUsize::new(0), peak: AtomicUsize::new(0), hold: Duration::ZERO });
+        let mut co = Coordinator::new(cfg, fl.clone(), Arc::new(FakeChecker { calls: AtomicUsize::new(0), after: 0 }), chrono::Local::now(), "manual", "selftest");
+        co.recheck_config = false;
+        let start = Instant::now();
+        let s = Arc::new(co).run(only);
+        (s, fl.log.lock().unwrap().iter().map(|x| x.0.clone()).collect::<Vec<_>>(), start.elapsed())
+    };
+    let mut needs = item("needs-late", Group::High, 0, &["late"]);
+    needs.timeout_seconds = 1;
+    let (_, log, _) = run(vec![item("late", Group::Low, 2, &[]), needs], None);
+    t.check("a dependency slower than the app's own time limit is waited for", log == ["late", "needs-late"], &log);
+    // A loop (an old or hand-written file) still ends.
+    let (mut a, mut b) = (item("loop-a", Group::High, 0, &["loop-b"]), item("loop-b", Group::High, 0, &["loop-a"]));
+    (a.timeout_seconds, b.timeout_seconds) = (1, 1);
+    let (_, log, took) = run(vec![a, b], None);
+    t.check("a dependency loop ends at the time limit", log.is_empty() && took < Duration::from_secs(3), (&log, took));
+    let one = item("now", Group::Delayed, 5, &[]);
+    let id = one.id.clone();
+    let (_, log, took) = run(vec![one], Some(&[id]));
+    t.check("an app started by hand starts at once, whatever its delay", log == ["now"] && took < Duration::from_secs(2), (&log, took));
 }
 
 // ---------------------------------------------------------------- real system, harmless targets

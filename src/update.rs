@@ -238,11 +238,42 @@ fn says_version(exe: &Path) -> Option<String> {
     None
 }
 
-/// Swap the exe in one step. A running one simply goes on from the file it was moved to, which is returned.
-fn swap(exe: &Path, data: &[u8], version: &str) -> Result<PathBuf, String> {
+/// Put `new` in the place of `exe`, which becomes `aside`. Whatever happens, there is a file at `exe` afterwards.
+fn replace(exe: &Path, new: &Path, aside: &Path) -> Result<(), String> {
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{ReplaceFileW, REPLACE_FILE_FLAGS};
-    let (new, old) = (exe.with_file_name("logonloom.new.exe"), exe.with_file_name(format!("logonloom.old-{}.exe", Local::now().format("%Y%m%d%H%M%S"))));
+    let (a, b, c) = (core::wide(&exe.to_string_lossy()), core::wide(&new.to_string_lossy()), core::wide(&aside.to_string_lossy()));
+    // A virus scanner or a backup may be reading the file just now: that passes.
+    let busy = windows::Win32::Foundation::ERROR_SHARING_VIOLATION.to_hresult();
+    for n in 0.. {
+        match unsafe { ReplaceFileW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr()), PCWSTR(c.as_ptr()), REPLACE_FILE_FLAGS(0), None, None) } {
+            Ok(()) => break,
+            Err(e) => {
+                // Windows may give up half-way, with the old file already moved aside.
+                for _ in 0..40 {
+                    if exe.exists() || std::fs::rename(aside, exe).is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                // Better the new version than none.
+                if !exe.exists() && std::fs::copy(new, exe).is_err() {
+                    return Err(format!("{e} ({})", aside.display()));
+                }
+                if e.code() != busy || n >= 40 {
+                    return Err(e.to_string());
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Swap the exe in one step. A running one simply goes on from the file it was moved to, which is returned.
+fn swap(exe: &Path, data: &[u8], version: &str) -> Result<PathBuf, String> {
+    // A name of its own: scripts/update.ps1 may be at work too. `clean_up` knows both.
+    let (new, old) = (exe.with_file_name(format!("logonloom.old-new-{}.exe", std::process::id())), exe.with_file_name(format!("logonloom.old-{}.exe", Local::now().format("%Y%m%d%H%M%S"))));
     let cannot = |e: &dyn std::fmt::Display| tf!("无法替换程序文件。{}", "Couldn't replace the app file. {}", e);
     let r = (|| {
         let mut f = std::fs::File::create(&new).map_err(|e| cannot(&e))?;
@@ -253,18 +284,10 @@ fn swap(exe: &Path, data: &[u8], version: &str) -> Result<PathBuf, String> {
             core::log(format!("update: the new file says {says:?}, not {version}"));
             return Err(t("新版本无法在此电脑上运行，未作任何更改。", "The new version can't run on this PC. Nothing was changed.").to_string());
         }
-        let (a, b, c) = (core::wide(&exe.to_string_lossy()), core::wide(&new.to_string_lossy()), core::wide(&old.to_string_lossy()));
-        // A virus scanner or a backup may be reading the file just now: that passes.
-        let busy = windows::Win32::Foundation::ERROR_SHARING_VIOLATION.to_hresult();
-        for n in 0.. {
-            match unsafe { ReplaceFileW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr()), PCWSTR(c.as_ptr()), REPLACE_FILE_FLAGS(0), None, None) } {
-                Err(e) if e.code() == busy && n < 40 => std::thread::sleep(Duration::from_millis(250)),
-                r => return r.map_err(|e| cannot(&e)),
-            }
-        }
-        unreachable!()
+        replace(exe, &new, &old).map_err(|e| cannot(&e))
     })();
-    if r.is_err() {
+    // (With no file in place, every copy that is left is worth keeping.)
+    if r.is_err() && exe.exists() {
         let _ = std::fs::remove_file(&new);
     }
     r.map(|_| old)
@@ -272,24 +295,44 @@ fn swap(exe: &Path, data: &[u8], version: &str) -> Result<PathBuf, String> {
 
 /// Download, verify, replace. The old version keeps running until it is restarted.
 pub fn install(r: &Release, p: &Progress) -> Result<(), String> {
-    let _ = install_to(&paths::exe(), r, p)?;
+    let _ = install_to(&paths::exe(), r, p, || true)?;
     core::log(format!("update: {} -> {}", crate::VERSION, r.version));
     let _ = Status::change(|s| s.updated_from = crate::VERSION.into());
     Ok(())
 }
 
-/// Where the version before it is now; `None` when the new one was already in place.
-pub fn install_to(exe: &Path, r: &Release, p: &Progress) -> Result<Option<PathBuf>, String> {
+/// Where this process's own file is, when another version has taken its place.
+fn moved_aside() -> Option<PathBuf> {
+    own_file(std::process::id())
+}
+
+/// The same for another process of ours.
+pub fn own_file(pid: u32) -> Option<PathBuf> {
+    let here = core::procs::image_path(pid)?;
+    (core::procs::normalize(&here) != core::procs::normalize(&paths::exe().to_string_lossy())).then(|| here.into())
+}
+
+/// Where the version before it is now; `None` when nothing is known of one. `still`: asked once more right
+/// before the swap, as the download can take minutes.
+pub fn install_to(exe: &Path, r: &Release, p: &Progress, still: impl Fn() -> bool) -> Result<Option<PathBuf>, String> {
     let _one = NamedLock::acquire("Install", Duration::from_millis(0))?;
-    // Already swapped (by another way): only the restart is left.
-    if says_version(exe).as_deref() == Some(&r.version) {
-        return Ok(None);
+    // Already swapped (by another way), perhaps for something newer yet: only the restart is left.
+    if says_version(exe).is_some_and(|v| v == r.version || newer(&v, &r.version)) {
+        return Ok(moved_aside());
     }
     let data = download(r, p)?;
     if sha256(&data)? != r.sha256 {
         return Err(t("下载的文件未通过校验，未作任何更改。请重试。", "The downloaded file didn't pass verification. Nothing was changed. Try again.").into());
     }
-    p.installing.store(true, Ordering::Relaxed);
+    // In this order: whoever cancels looks at `installing` afterwards, so one of the two always sees the other.
+    p.installing.store(true, Ordering::SeqCst);
+    if p.cancel.load(Ordering::SeqCst) || !still() {
+        return Err(CANCELLED.into());
+    }
+    // Something newer may have been put there during the download.
+    if says_version(exe).is_some_and(|v| newer(&v, &r.version)) {
+        return Ok(moved_aside());
+    }
     swap(exe, &data, &r.version).map(Some)
 }
 
@@ -303,7 +346,14 @@ pub struct Swapped {
 fn install_unasked() -> Result<Option<Swapped>, String> {
     let s = check()?;
     let Some(r) = s.automatic() else { return Ok(None) };
-    let old = install_to(&paths::exe(), r, &Progress::default())?;
+    let wanted = || {
+        let c = core::AppConfig::load();
+        c.auto_update && !c.no_update_check && Status::load().automatic().is_some_and(|x| x.version == r.version)
+    };
+    let old = match install_to(&paths::exe(), r, &Progress::default(), wanted) {
+        Err(e) if e == CANCELLED => return Ok(None),
+        x => x?,
+    };
     core::log(format!("update: {} -> {} (automatic)", crate::VERSION, r.version));
     let v = r.version.clone();
     let _ = Status::change(|s| {
@@ -311,6 +361,13 @@ fn install_unasked() -> Result<Option<Swapped>, String> {
         s.quiet = v;
     });
     Ok(Some(Swapped { version: r.version.clone(), old }))
+}
+
+/// For a restart the user asked for: the build on disk does not start, so the one that ran until now takes its
+/// place again: that of the tray (`tray`), or else of this process. False when both are that very file.
+pub fn back_to_own(tray: Option<PathBuf>) -> Result<bool, String> {
+    let Some(old) = tray.filter(|p| p.is_file()).or_else(moved_aside) else { return Ok(false) };
+    roll_back(&Swapped { version: says_version(&paths::exe()).unwrap_or_default(), old: Some(old) }).map(|_| true)
 }
 
 /// The new version did not start: the one before it takes its place again.
@@ -329,12 +386,13 @@ pub fn roll_back(u: &Swapped) -> Result<(), String> {
 fn put_back(exe: &Path, old: &Path) -> Result<(), String> {
     // Named like the other leftovers, so `clean_up` removes it.
     let bad = exe.with_file_name(format!("logonloom.old-failed-{}.exe", Local::now().format("%Y%m%d%H%M%S")));
-    std::fs::rename(exe, &bad).map_err(|e| e.to_string())?;
-    std::fs::rename(old, exe).map_err(|e| {
-        // A version that cannot start is still better than no file for the logon task.
-        let _ = std::fs::rename(&bad, exe);
-        e.to_string()
-    })
+    // From a copy: Windows does not let a file that is running (as `old` is here) replace another one.
+    let copy = exe.with_file_name(format!("logonloom.old-back-{}.exe", std::process::id()));
+    let r = std::fs::copy(old, &copy).map_err(|e| e.to_string()).and_then(|_| if exe.exists() { replace(exe, &copy, &bad) } else { std::fs::rename(&copy, exe).map_err(|e| e.to_string()) });
+    if r.is_err() && exe.exists() {
+        let _ = std::fs::remove_file(&copy);
+    }
+    r
 }
 
 /// The version an automatic update just brought, the first time it is asked for.
@@ -369,7 +427,7 @@ pub fn watch(tell: impl Fn(&Release), idle: impl Fn() -> bool, restart: impl FnO
     let pause = |s: u64| std::thread::sleep(Duration::from_secs(if test { 2 } else { s }));
     pause(60);
     let waited = |since: Option<Instant>| since.is_none_or(|t| t.elapsed() > AGAIN);
-    let (mut unanswered, mut failed, mut failures) = (None, None, 0);
+    let (mut unanswered, mut failed, mut failures, mut of) = (None, None, 0, String::new());
     loop {
         let cfg = core::AppConfig::load();
         core::set_english(cfg.english);
@@ -380,6 +438,11 @@ pub fn watch(tell: impl Fn(&Release), idle: impl Fn() -> bool, restart: impl FnO
                 unanswered = check().is_err().then(Instant::now);
             }
             let s = Status::load();
+            // Counted per version: the next one may install well.
+            let v = s.automatic().map(|r| r.version.clone()).unwrap_or_default();
+            if v != of {
+                (failed, failures, of) = (None, 0, v);
+            }
             // Three failures in a row: let the user know there is something to do by hand.
             let auto = cfg.auto_update && failures < 3 && s.automatic().is_some();
             if auto && waited(failed) {
@@ -460,6 +523,14 @@ mod tests {
         std::fs::write(&old, "old").unwrap();
         put_back(&exe, &old).unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+        // Also while the old one runs, as it does when it goes back to itself.
+        std::fs::copy(core::system_dir().join("ping.exe"), &old).unwrap();
+        let mut c = std::process::Command::new(&old).args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let r = put_back(&exe, &old);
+        c.kill().unwrap();
+        c.wait().unwrap();
+        r.unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), std::fs::read(&old).unwrap());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

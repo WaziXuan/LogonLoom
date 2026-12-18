@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::changes::{self, Action, Switch, Verdict};
 use crate::core::{self, paths, t};
-use crate::inventory::{entry_exists, NativeState, SourceKind, StartupEntry};
+use crate::inventory::{command_changed, entry_exists, NativeState, SourceKind, StartupEntry};
 use crate::orchestrate::{launch_lock, resolve_exe, Group, ManagedConfig, ManagedItem, Origin, Target, TargetKind};
 use crate::tasks;
 use crate::tf;
@@ -23,6 +23,23 @@ fn kind_for(path: &str) -> TargetKind {
         Some("lnk") => TargetKind::Shortcut,
         _ => TargetKind::Exe,
     }
+}
+
+/// Windows opens any file in a Startup folder; LogonLoom starts programs and scripts only.
+pub fn startable(path: &str) -> bool {
+    kind_for(path) != TargetKind::Exe || std::path::Path::new(path).extension().is_none_or(|e| ["exe", "com", "scr"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// The Windows entry is gone, so there is nothing to hand back to: LogonLoom goes on starting the app.
+fn make_custom(i: &mut ManagedItem) {
+    if let Some((from, d)) = i.origin.take().and_then(|o| o.direct.map(|d| (o.location, d))) {
+        // The shortcut went with its entry. (Not another one that the user has chosen since.)
+        if i.target.kind == TargetKind::Shortcut && i.target.path.eq_ignore_ascii_case(&from) && !std::path::Path::new(&core::expand_env(&i.target.path)).is_file() {
+            let edited = |mine: &str, was: String| if mine.trim().is_empty() { was } else { mine.to_string() };
+            i.target = Target { args: edited(&i.target.args, d.args.clone()), work_dir: edited(&i.target.work_dir, d.work_dir.clone()), ..d };
+        }
+    }
+    (i.auto_reclaim, i.pending, i.releasing) = (false, false, false);
 }
 
 pub fn op_lock() -> Result<core::NamedLock, String> {
@@ -44,11 +61,20 @@ pub fn take_inner(e: &StartupEntry, group: Group, delay: u32, customize: &dyn Fn
     if require_self_task && (self_task_problem().is_some() || !self_task_installed()) {
         return Err(t("请先在“设置”中打开“登录时启动 LogonLoom”，否则此应用不会在登录时启动。", "First turn on Start LogonLoom when I sign in in Settings. Otherwise this app won't start.").into());
     }
+    // The window may have been open for a while: only what the user saw is taken over.
+    let changed = || Err(t("此启动项刚刚被更改。请刷新后重试。", "This startup entry just changed. Refresh and try again.").to_string());
+    if entry_exists(&e.id, &e.location, &e.value_name) == Some(false) || command_changed(e) {
+        return changed();
+    }
+    let direct = |exe: &str| Target { kind: TargetKind::Exe, path: exe.into(), args: e.args.clone(), work_dir: e.work_dir.clone(), ps_bypass: false, use_pwsh: false };
     let target = if e.kind == SourceKind::StartupFolder && e.location.to_lowercase().ends_with(".lnk") {
         Target { kind: TargetKind::Shortcut, path: e.location.clone(), args: String::new(), work_dir: String::new(), ps_bypass: false, use_pwsh: false }
     } else {
         let exe = e.exe.clone().ok_or(t("找不到应用路径。", "App path not found."))?;
-        Target { kind: kind_for(&exe), path: exe, args: e.args.clone(), work_dir: e.work_dir.clone(), ps_bypass: false, use_pwsh: false }
+        if !startable(&exe) {
+            return Err(t("此启动项不是应用或脚本，只能由 Windows 打开，因此不能添加。", "This entry isn't an app or a script. Only Windows can open it, so it can't be added.").into());
+        }
+        Target { kind: kind_for(&exe), ..direct(&exe) }
     };
     let before = changes::capture(e)?;
     let was_on = before.is_enabled() && e.state != NativeState::Disabled;
@@ -60,7 +86,8 @@ pub fn take_inner(e: &StartupEntry, group: Group, delay: u32, customize: &dyn Fn
     item.pending = true;
     item.origin = Some(Origin {
         entry_id: e.id.clone(), source: e.source_label.clone(), location: e.location.clone(), value_name: e.value_name.clone(),
-        take_over_op: String::new(), original: before.clone(), disabled: before.clone(),
+        take_over_op: String::new(), original: before.clone(), disabled: before.clone(), command: e.raw_command.clone(),
+        direct: e.exe.as_deref().filter(|x| item.target.kind == TargetKind::Shortcut && x.to_lowercase().ends_with(".exe")).map(direct),
     });
     customize(&mut item)?;
     if item.target.path.trim().is_empty() {
@@ -80,7 +107,8 @@ pub fn take_inner(e: &StartupEntry, group: Group, delay: u32, customize: &dyn Fn
         if cfg.items.iter().any(|i| i.origin.as_ref().map(|o| o.entry_id == e.id).unwrap_or(false)) {
             return Err(t("此应用已在启动计划中。", "This app is already in the startup plan.").into());
         }
-        item.order = cfg.items.iter().filter(|i| i.group == group).count() as i32;
+        item.order = cfg.next_order(item.group);
+        item.name = cfg.free_name(&item.name);
         cfg.items.push(item.clone());
         Ok(())
     })?;
@@ -106,7 +134,7 @@ pub fn take_inner(e: &StartupEntry, group: Group, delay: u32, customize: &dyn Fn
         Err(err) => {
             // Forget the item only when Windows certainly still starts the program.
             // Otherwise it stays pending and `recover` settles it.
-            if changes::read_like(&before).is_ok_and(|s| s.is_enabled()) {
+            if err != crate::elevate::unfinished() && changes::read_like(&before).is_ok_and(|s| s.is_enabled()) {
                 let _ = ManagedConfig::update(|cfg| {
                     cfg.items.retain(|i| i.id != item.id);
                     Ok(())
@@ -129,6 +157,7 @@ pub fn release(item_id: &str) -> Result<String, String> {
     }
     let Some(o) = item.origin.clone() else {
         ManagedConfig::update(|cfg| {
+            needed(cfg, &item)?;
             cfg.items.retain(|i| i.id != item.id);
             Ok(())
         })?;
@@ -145,9 +174,7 @@ pub fn release(item_id: &str) -> Result<String, String> {
     // Windows would not start the program: keep the item, as a custom one that can simply be removed.
     if o.original.is_enabled() && entry_exists(&o.entry_id, &o.location, &o.value_name) == Some(false) {
         ManagedConfig::update(|cfg| {
-            let i = cfg.items.iter_mut().find(|i| i.id == item.id).ok_or(t("找不到此项目。", "Item not found."))?;
-            i.origin = None;
-            i.auto_reclaim = false;
+            make_custom(cfg.items.iter_mut().find(|i| i.id == item.id).ok_or(t("找不到此项目。", "Item not found."))?);
             Ok(())
         })?;
         return Err(t("找不到原有的 Windows 启动项，无法还原。此应用已改为自定义应用，仍由 LogonLoom 启动。如果不再需要，可将其删除。", "The original Windows startup entry no longer exists and can't be restored. The app is now a custom app that LogonLoom still starts. Delete it if you don't need it.").into());
@@ -155,9 +182,7 @@ pub fn release(item_id: &str) -> Result<String, String> {
     // Phase 1: pending — no run will launch it from now on.
     ManagedConfig::update(|cfg| {
         // Again under the config lock: the editor may have added one meanwhile (it refuses pending items).
-        if cfg.items.iter().any(|x| x.id != item.id && x.depends_on.iter().any(|d| d == &item.id || d.eq_ignore_ascii_case(&item.name))) {
-            return Err(t("有其他应用依赖此应用，无法还原。", "Another app depends on this one, so it can't be restored.").into());
-        }
+        needed(cfg, &item)?;
         let i = cfg.items.iter_mut().find(|i| i.id == item.id).ok_or(t("找不到此项目。", "Item not found."))?;
         i.pending = true;
         i.releasing = true;
@@ -180,7 +205,7 @@ pub fn release(item_id: &str) -> Result<String, String> {
         }
         Err(e) => {
             // Ours again only when the Windows entry is certainly off; otherwise `recover` settles it.
-            if changes::read_like(&o.original).is_ok_and(|s| !s.is_enabled()) {
+            if e != crate::elevate::unfinished() && changes::read_like(&o.original).is_ok_and(|s| !s.is_enabled()) {
                 let _ = ManagedConfig::update(|cfg| {
                     if let Some(i) = cfg.items.iter_mut().find(|i| i.id == item.id) {
                         i.pending = false;
@@ -192,6 +217,14 @@ pub fn release(item_id: &str) -> Result<String, String> {
             Err(e)
         }
     }
+}
+
+/// Does another item wait for this one?
+fn needed(cfg: &ManagedConfig, item: &ManagedItem) -> Result<(), String> {
+    if cfg.items.iter().any(|x| x.id != item.id && x.depends_on.iter().any(|d| d == &item.id || d.eq_ignore_ascii_case(&item.name))) {
+        return Err(t("有其他应用依赖此应用，无法移除。", "Another app depends on this one, so it can't be removed.").into());
+    }
+    Ok(())
 }
 
 /// Settle half-finished take-overs / releases after a crash. The Windows entry decides:
@@ -207,7 +240,7 @@ pub fn recover() -> Vec<String> {
     let r = ManagedConfig::update(|cfg| {
         let mut keep = vec![];
         for mut it in std::mem::take(&mut cfg.items) {
-            if !it.pending {
+            if !it.pending || changes::in_flight(&it.id) {
                 keep.push(it);
                 continue;
             }
@@ -217,19 +250,16 @@ pub fn recover() -> Vec<String> {
             let gone = it.origin.as_ref().is_some_and(|o| entry_exists(&o.entry_id, &o.location, &o.value_name) == Some(false));
             match now {
                 Some(Ok(_)) if gone && was_on => {
-                    notes.push(tf!("“{}”：找不到原有的 Windows 启动项，已改为自定义应用。", "'{}': The original Windows startup entry no longer exists. It is now a custom app.", it.name));
-                    it.origin = None;
-                    it.auto_reclaim = false;
-                    it.pending = false;
-                    it.releasing = false;
+                    notes.push(tf!("“{}”：找不到原有的 Windows 启动项，已改为自定义应用。", "“{}”: The original Windows startup entry no longer exists. It is now a custom app.", it.name));
+                    make_custom(&mut it);
                     keep.push(it);
                 }
                 Some(Ok(s)) if it.releasing && !s.is_enabled() && !was_on => {
-                    notes.push(tf!("“{}”：已还原。原有的 Windows 启动项为禁用状态。", "'{}': Restored. The original Windows startup entry was disabled.", it.name));
+                    notes.push(tf!("“{}”：已还原。原有的 Windows 启动项为禁用状态。", "“{}”: Restored. The original Windows startup entry was disabled.", it.name));
                 }
                 Some(Ok(s)) if !s.is_enabled() => {
                     if it.releasing {
-                        notes.push(tf!("“{}”：上次还原未完成，仍由 LogonLoom 启动。", "'{}': The last restore didn't finish. LogonLoom still starts it.", it.name));
+                        notes.push(tf!("“{}”：上次还原未完成，仍由 LogonLoom 启动。", "“{}”: The last restore didn't finish. LogonLoom still starts it.", it.name));
                         it.pending = false;
                         it.releasing = false;
                         keep.push(it);
@@ -239,15 +269,15 @@ pub fn recover() -> Vec<String> {
                         o.disabled = s;
                     }
                     it.pending = false;
-                    notes.push(tf!("“{}”：已添加到启动计划。", "'{}': Added to the startup plan.", it.name));
+                    notes.push(tf!("“{}”：已添加到启动计划。", "“{}”: Added to the startup plan.", it.name));
                     keep.push(it);
                 }
                 Some(Ok(_)) | None => {
-                    notes.push(tf!("“{}”：Windows 启动项已启用，已从启动计划中移除。", "'{}': The Windows startup entry is on, so it was removed from the startup plan.", it.name));
+                    notes.push(tf!("“{}”：Windows 启动项已启用，已从启动计划中移除。", "“{}”: The Windows startup entry is on, so it was removed from the startup plan.", it.name));
                 }
                 Some(Err(e)) => {
                     // Cannot tell: keep it pending (never launched) and say so.
-                    notes.push(tf!("“{}”：更改未完成，无法读取原有的启动项：{}", "'{}': The change is incomplete because the original entry couldn't be read: {}", it.name, e));
+                    notes.push(tf!("“{}”：更改未完成，无法读取原有的启动项：{}", "“{}”: The change is incomplete because the original entry couldn't be read: {}", it.name, e));
                     keep.push(it);
                 }
             }
@@ -291,8 +321,18 @@ pub fn self_task_problem() -> Option<String> {
     if a.args.split_whitespace().next() != Some("--autostart") {
         return Some(tf!("LogonLoom 登录任务的参数无效（{}），应为 --autostart。", "The LogonLoom sign-in task has invalid arguments ({}). Expected --autostart.", a.args));
     }
-    if !ti.triggers.iter().any(|tr| tr.0 == tasks::TRIGGER_LOGON && tr.1) {
+    if ti.highest && crate::elevate::splits_token() {
+        return Some(t("LogonLoom 的登录任务设为以最高权限运行，因此不会启动任何应用。请在“设置”中重新打开“登录时启动 LogonLoom”。", "The LogonLoom sign-in task runs with highest privileges, so it won't start any apps. In Settings, turn Start LogonLoom when I sign in off and on again.").into());
+    }
+    let mut logon = ti.triggers.iter().filter(|tr| tr.0 == tasks::TRIGGER_LOGON && tr.1).peekable();
+    if logon.peek().is_none() {
         return Some(t("LogonLoom 的登录任务缺少已启用的“登录时”触发器。", "The LogonLoom sign-in task has no enabled sign-in trigger.").into());
+    }
+    // Of somebody else? (No name: anyone's sign-in. A name Windows cannot look up proves nothing.)
+    let me = core::session::token_sid();
+    let other = |who: &str| !who.is_empty() && me.is_some() && core::session::sid_of(who).is_some_and(|s| Some(s) != me);
+    if other(&ti.user_id) || logon.all(|tr| other(&tr.3)) {
+        return Some(tf!("LogonLoom 的登录任务属于其他用户（{}）。", "The LogonLoom sign-in task belongs to another user ({}).", ti.user_id));
     }
     None
 }
