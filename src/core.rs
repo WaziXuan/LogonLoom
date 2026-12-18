@@ -103,7 +103,7 @@ pub fn try_load_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T, St
         match File::open(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 if n >= 10 {
-                    return Err(crate::tf!("配置文件暂时打不开：{}", "config file cannot be opened: {}", format!("{}: {e}", path.display())));
+                    return Err(crate::tf!("无法打开配置文件：{}", "Couldn't open the configuration file: {}", format!("{}: {e}", path.display())));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
@@ -133,7 +133,7 @@ pub fn try_load_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T, St
             }
         }
     }
-    if seen { Err(crate::tf!("配置文件读不了：{}", "config file unreadable: {}", errs.join("; "))) } else { Ok(T::default()) }
+    if seen { Err(crate::tf!("无法读取配置文件：{}", "Couldn't read the configuration file: {}", errs.join("; "))) } else { Ok(T::default()) }
 }
 
 fn bak(p: &Path) -> PathBuf {
@@ -194,7 +194,7 @@ impl NamedLock {
                 Ok(NamedLock(h))
             } else {
                 let _ = CloseHandle(h);
-                Err(crate::tf!("等不到锁 {}（别的 LogonLoom 进程正在用）", "timed out waiting for lock {} (another LogonLoom process holds it)", name))
+                Err(crate::tf!("LogonLoom 正在处理其他操作，请稍后重试。（{}）", "LogonLoom is busy with another operation. Try again later. ({})", name))
             }
         }
     }
@@ -554,7 +554,7 @@ pub mod procs {
             }
         }
         match unknown {
-            Some(pid) => Err(crate::tf!("有个同名进程（pid {}）读不到路径，无法确认是不是它", "a process with that name (pid {}) has an unreadable path", pid)),
+            Some(pid) => Err(crate::tf!("无法读取同名进程（PID {}）的路径", "Couldn't read the path of a process with this name (PID {})", pid)),
             None => Ok(None),
         }
     }

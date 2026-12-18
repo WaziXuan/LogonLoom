@@ -40,14 +40,14 @@ pub fn compare(scan: &ScanResult, update: bool) -> Vec<Finding> {
                 continue;
             }
             match b.entries.get(&e.id) {
-                None => out.push(Finding { kind: "new", entry_id: e.id.clone(), text: tf!("新的自启项：{}（{}）", "New autostart entry: {} ({})", e.name, e.source_label) }),
-                Some(fp) if *fp != e.fingerprint => out.push(Finding { kind: "changed", entry_id: e.id.clone(), text: tf!("自启项的命令变了：{}", "Command changed: {}", e.name) }),
+                None => out.push(Finding { kind: "new", entry_id: e.id.clone(), text: tf!("“{}”已设置为登录时启动（{}）", "'{}' is set to start at sign-in ({})", e.name, e.source_label) }),
+                Some(fp) if *fp != e.fingerprint => out.push(Finding { kind: "changed", entry_id: e.id.clone(), text: tf!("“{}”的启动命令已更改", "The startup command of '{}' changed", e.name) }),
                 _ => {}
             }
         }
     }
     for e in scan.entries.iter().filter(|e| e.managed && e.state == NativeState::Enabled) {
-        out.push(Finding { kind: "reenabled", entry_id: e.id.clone(), text: tf!("「{}」已由 LogonLoom 接管，但它的 Windows 自启又被打开了", "'{}' is managed but its Windows autostart is on again", e.name) });
+        out.push(Finding { kind: "reenabled", entry_id: e.id.clone(), text: tf!("“{}”由启动计划管理，但其 Windows 启动项已重新启用。", "'{}' is managed by the startup plan, but its Windows startup entry is on again.", e.name) });
     }
     if update || first {
         b.schema_version = 1;
@@ -92,7 +92,7 @@ pub fn reclaim(scan: &ScanResult, cfg: &mut ManagedConfig) -> Vec<String> {
         let list = g.get_or_insert_with(HashMap::new).entry(id.clone()).or_default();
         list.retain(|t| t.elapsed() < Duration::from_secs(60));
         if list.len() >= 3 {
-            notes.push(tf!("「{}」反复重新打开自启，已暂停自动收回", "'{}' keeps re-enabling itself; auto-reclaim paused", it.name));
+            notes.push(tf!("“{}”多次重新启用其启动项，已停止自动禁用。", "'{}' keeps turning its startup entry back on. Automatic disabling has stopped.", it.name));
             paused.push(id.clone());
             if let Some(m) = cfg.items.iter_mut().find(|i| i.id == id) {
                 m.auto_reclaim = false;
@@ -100,10 +100,10 @@ pub fn reclaim(scan: &ScanResult, cfg: &mut ManagedConfig) -> Vec<String> {
             dirty = true;
             continue;
         }
-        match changes::set_enabled(e, false, Action::AutoReclaim, Some(&id), t("自动收回", "auto-reclaim")) {
+        match changes::set_enabled(e, false, Action::AutoReclaim, Some(&id), t("自动禁用", "Auto-disable")) {
             Ok(_) => {
                 list.push(Instant::now());
-                notes.push(tf!("已自动收回「{}」的 Windows 自启", "Reclaimed '{}'", it.name));
+                notes.push(tf!("已自动禁用“{}”的 Windows 启动项。", "The Windows startup entry for '{}' was disabled automatically.", it.name));
             }
             Err(err) => notes.push(format!("{}: {err}", it.name)),
         }

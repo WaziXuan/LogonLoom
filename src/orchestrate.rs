@@ -25,10 +25,10 @@ impl Group {
     pub const ALL: [Group; 4] = [Group::High, Group::Medium, Group::Low, Group::Delayed];
     pub fn label(self) -> &'static str {
         match self {
-            Group::High => t("高（最先）", "High"),
+            Group::High => t("高", "High"),
             Group::Medium => t("中", "Medium"),
             Group::Low => t("低", "Low"),
-            Group::Delayed => t("延后", "Delayed"),
+            Group::Delayed => t("延迟", "Delayed"),
         }
     }
 }
@@ -97,7 +97,7 @@ impl Condition {
     /// `process <name|path>` · `tcp host:port [xN]` · `url <http(s)://…> [proxy=…] [expect=200,204]`
     pub fn parse(line: &str) -> Result<Condition, String> {
         let line = line.trim();
-        let (kw, rest) = line.split_once(char::is_whitespace).ok_or_else(|| tf!("格式不对：{}", "bad condition: {}", line))?;
+        let (kw, rest) = line.split_once(char::is_whitespace).ok_or_else(|| tf!("格式无效：{}", "Invalid format: {}", line))?;
         let rest = rest.trim();
         let base = Condition { kind: ConditionType::Process, process: String::new(), host: String::new(), port: 0, url: String::new(), proxy: String::new(), expect: vec![], consecutive: 1 };
         match kw.to_lowercase().as_str() {
@@ -105,14 +105,14 @@ impl Condition {
             "tcp" => {
                 let mut parts = rest.split_whitespace();
                 let hp = parts.next().unwrap_or("");
-                let (h, p) = hp.rsplit_once(':').ok_or_else(|| tf!("tcp 要写成 主机:端口：{}", "tcp needs host:port: {}", hp))?;
-                let port: u16 = p.parse().map_err(|_| tf!("端口不对：{}", "bad port: {}", p))?;
+                let (h, p) = hp.rsplit_once(':').ok_or_else(|| tf!("端口条件的格式应为“tcp 主机:端口”：{}", "Use the format tcp host:port: {}", hp))?;
+                let port: u16 = p.parse().map_err(|_| tf!("端口无效：{}", "Invalid port: {}", p))?;
                 let mut consecutive = 2;
                 for x in parts {
                     if let Some(n) = x.strip_prefix('x').and_then(|n| n.parse().ok()) {
                         consecutive = n;
                     } else {
-                        return Err(tf!("不认识：{}", "unknown: {}", x));
+                        return Err(tf!("无法识别：{}", "Not recognized: {}", x));
                     }
                 }
                 Ok(Condition { kind: ConditionType::Tcp, host: h.trim_matches(|c| c == '[' || c == ']').into(), port, consecutive: consecutive.max(1), ..base })
@@ -121,24 +121,24 @@ impl Condition {
                 let mut parts = rest.split_whitespace();
                 let url = parts.next().unwrap_or("").to_string();
                 if !(url.starts_with("http://") || url.starts_with("https://")) {
-                    return Err(tf!("网址要以 http:// 或 https:// 开头：{}", "url must start with http(s)://: {}", url));
+                    return Err(tf!("网址应以 http:// 或 https:// 开头：{}", "Start the URL with http:// or https://: {}", url));
                 }
                 let mut c = Condition { kind: ConditionType::Url, url, ..base };
                 for x in parts {
                     if let Some(p) = x.strip_prefix("proxy=") {
                         if !(p.starts_with("http://") || p.starts_with("socks5://") || p.starts_with("socks5h://")) {
-                            return Err(tf!("代理要写成 http://… 或 socks5://…：{}", "proxy must be http:// or socks5://: {}", p));
+                            return Err(tf!("代理地址应以 http:// 或 socks5:// 开头：{}", "Start the proxy address with http:// or socks5://: {}", p));
                         }
                         c.proxy = p.into();
                     } else if let Some(e) = x.strip_prefix("expect=") {
-                        c.expect = e.split(',').map(|n| n.trim().parse::<u16>().map_err(|_| tf!("状态码不对：{}", "bad status: {}", n))).collect::<Result<_, _>>()?;
+                        c.expect = e.split(',').map(|n| n.trim().parse::<u16>().map_err(|_| tf!("状态代码无效：{}", "Invalid status code: {}", n))).collect::<Result<_, _>>()?;
                     } else {
-                        return Err(tf!("不认识：{}", "unknown: {}", x));
+                        return Err(tf!("无法识别：{}", "Not recognized: {}", x));
                     }
                 }
                 Ok(c)
             }
-            _ => Err(tf!("条件要以 process / tcp / url 开头：{}", "condition must start with process/tcp/url: {}", line)),
+            _ => Err(tf!("条件应以 process、tcp 或 url 开头：{}", "Start the condition with process, tcp or url: {}", line)),
         }
     }
 
@@ -274,25 +274,25 @@ impl ManagedConfig {
         let mut names = HashSet::new();
         for it in &self.items {
             if !names.insert(it.name.to_lowercase()) {
-                errs.push(tf!("名字重复：{}", "duplicate name: {}", it.name));
+                errs.push(tf!("名称已存在：{}", "This name is already in use: {}", it.name));
             }
             for d in &it.depends_on {
                 match self.resolve(d) {
-                    None => errs.push(tf!("「{}」依赖的「{}」不存在", "'{}' depends on unknown '{}'", it.name, d)),
-                    Some(x) if x.id == it.id => errs.push(tf!("「{}」不能依赖自己", "'{}' depends on itself", it.name)),
-                    Some(x) if !x.enabled && it.enabled => errs.push(tf!("「{}」依赖的「{}」被停用了", "'{}' depends on disabled '{}'", it.name, x.name)),
+                    None => errs.push(tf!("“{}”依赖的应用“{}”不存在。", "'{}' depends on '{}', which doesn't exist.", it.name, d)),
+                    Some(x) if x.id == it.id => errs.push(tf!("“{}”不能依赖其自身。", "'{}' can't depend on itself.", it.name)),
+                    Some(x) if !x.enabled && it.enabled => errs.push(tf!("“{}”依赖的应用“{}”已禁用。", "'{}' depends on '{}', which is disabled.", it.name, x.name)),
                     _ => {}
                 }
             }
             if it.timeout_seconds == 0 && (!it.depends_on.is_empty() || !it.wait_for.is_empty() || !it.ready_when.is_empty()) {
-                errs.push(tf!("「{}」有等待条件，超时不能为 0", "'{}' waits on something; timeout cannot be 0", it.name));
+                errs.push(tf!("“{}”设置了条件，超时必须大于 0。", "'{}' has conditions, so its time-out must be more than 0.", it.name));
             }
             if it.target.path.trim().is_empty() {
-                errs.push(tf!("「{}」没有填程序路径", "'{}' has no target", it.name));
+                errs.push(tf!("请输入“{}”的路径。", "Enter a path for '{}'.", it.name));
             }
         }
         if let Some(cycle) = self.find_cycle() {
-            errs.push(tf!("依赖成环：{}", "dependency cycle: {}", cycle.join(" → ")));
+            errs.push(tf!("应用之间存在循环依赖：{}", "Apps depend on each other in a loop: {}", cycle.join(" → ")));
         }
         errs
     }
@@ -399,7 +399,7 @@ impl Launcher for SilentLauncher {
             let exe = match resolve_exe(&item.target) {
                 Some(x) => x,
                 None if item.target.kind == TargetKind::Shortcut => {
-                    return Err(t("读不出快捷方式指向的程序，无法确认是否已在运行", "cannot read the shortcut's target, so cannot tell whether it runs").into());
+                    return Err(t("无法读取快捷方式的目标，因此无法确认应用是否正在运行", "Couldn't read the shortcut's target, so it's unclear whether the app is running").into());
                 }
                 None => return Ok(None),
             };
@@ -419,7 +419,7 @@ impl Launcher for SilentLauncher {
         match t.kind {
             TargetKind::Task => {
                 tasks::run_safely(&t.path)?;
-                Ok(Launched { pid: None, how: crate::core::t("计划任务", "scheduled task").into() })
+                Ok(Launched { pid: None, how: crate::core::t("计划任务", "Scheduled task").into() })
             }
             TargetKind::Shortcut => {
                 let lnk = expand_env(&t.path);
@@ -484,7 +484,7 @@ fn start_file(file: &str, args: &str, work_dir: &str, t: &Target) -> Result<Laun
     });
     match r {
         Ok(child) => Ok(Launched { pid: Some(child.id()), how: if ext.is_empty() || ext == "exe" { "exe".into() } else { format!(".{ext}") } }),
-        Err(e) if e.raw_os_error() == Some(740) => Err(crate::core::t("这个程序要求管理员权限。请改用「计划任务」方式启动（为它建一个最高权限任务）。", "Requires elevation; launch it through an elevated scheduled task.").into()),
+        Err(e) if e.raw_os_error() == Some(740) => Err(crate::core::t("此应用需要管理员权限。请创建以最高权限运行的计划任务，然后将类型改为“计划任务”。", "This app needs administrator rights. Create a scheduled task that runs with highest privileges, then change the type to Scheduled task.").into()),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -515,7 +515,7 @@ fn shell_open(path: &str) -> Result<Launched, String> {
     let w = core::wide(path);
     let op = core::wide("open");
     let r = unsafe { ShellExecuteW(None, PCWSTR(op.as_ptr()), PCWSTR(w.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWMINNOACTIVE) };
-    if r.0 as isize > 32 { Ok(Launched { pid: None, how: "shell".into() }) } else { Err(tf!("打开失败（{}）", "shell open failed ({})", r.0 as isize)) }
+    if r.0 as isize > 32 { Ok(Launched { pid: None, how: "shell".into() }) } else { Err(tf!("无法打开（{}）", "Couldn't open ({})", r.0 as isize)) }
 }
 
 pub struct NetChecker;
@@ -526,7 +526,7 @@ impl Checker for NetChecker {
         match c.kind {
             ConditionType::Process => match procs::find_running(&c.process) {
                 Some(p) => (true, format!("pid {}", p.pid)),
-                None => (false, t("未运行", "not running").into()),
+                None => (false, t("未运行", "Not running").into()),
             },
             ConditionType::Tcp => {
                 let addrs: Vec<_> = match (c.host.as_str(), c.port).to_socket_addrs() {
@@ -535,10 +535,10 @@ impl Checker for NetChecker {
                 };
                 for a in addrs {
                     if TcpStream::connect_timeout(&a, budget.min(Duration::from_secs(1))).is_ok() {
-                        return (true, t("可连接", "connected").into());
+                        return (true, t("可连接", "Reachable").into());
                     }
                 }
-                (false, t("连不上", "refused").into())
+                (false, t("无法连接", "Can't connect").into())
             }
             ConditionType::Url => http_check(c, budget),
         }
@@ -583,19 +583,19 @@ pub enum ItemState { Disabled, WaitingDelay, WaitingDependency, WaitingCondition
 impl ItemState {
     pub fn label(self) -> &'static str {
         match self {
-            ItemState::Disabled => t("已停用", "disabled"),
-            ItemState::WaitingDelay => t("等待延迟", "waiting (delay)"),
-            ItemState::WaitingDependency => t("等待依赖", "waiting (dependency)"),
-            ItemState::WaitingCondition => t("等待条件", "waiting (condition)"),
-            ItemState::Launching => t("正在启动", "launching"),
-            ItemState::AlreadyRunning => t("已在运行，跳过", "already running"),
-            ItemState::Started => t("已启动", "started"),
-            ItemState::WaitingReady => t("等待就绪", "waiting until ready"),
-            ItemState::Ready => t("已就绪", "ready"),
-            ItemState::Blocked => t("被阻止", "blocked"),
-            ItemState::Failed => t("失败", "failed"),
-            ItemState::TimedOut => t("超时", "timed out"),
-            ItemState::Cancelled => t("已取消", "cancelled"),
+            ItemState::Disabled => t("已禁用", "Disabled"),
+            ItemState::WaitingDelay => t("延迟中", "Delayed"),
+            ItemState::WaitingDependency => t("等待依赖应用", "Waiting for another app"),
+            ItemState::WaitingCondition => t("等待启动条件", "Waiting for condition"),
+            ItemState::Launching => t("正在启动", "Starting"),
+            ItemState::AlreadyRunning => t("已在运行", "Already running"),
+            ItemState::Started => t("已启动", "Started"),
+            ItemState::WaitingReady => t("等待就绪", "Waiting to be ready"),
+            ItemState::Ready => t("就绪", "Ready"),
+            ItemState::Blocked => t("已阻止", "Blocked"),
+            ItemState::Failed => t("失败", "Failed"),
+            ItemState::TimedOut => t("已超时", "Timed out"),
+            ItemState::Cancelled => t("已取消", "Canceled"),
         }
     }
     pub fn is_bad(self) -> bool {
@@ -728,7 +728,7 @@ impl Coordinator {
                 if cancelled {
                     self.emit(it, ItemState::Cancelled, "", None);
                 } else {
-                    self.emit(it, ItemState::TimedOut, t("一直等不到启动名额", "no launch slot became free"), None);
+                    self.emit(it, ItemState::TimedOut, t("等待启动超时", "Timed out waiting to start"), None);
                 }
                 return false;
             }
@@ -757,11 +757,11 @@ impl Coordinator {
         let cfg = ManagedConfig::try_load().map_err(|e| (ItemState::Blocked, e))?;
         let cancelled = |s: &str| Err((ItemState::Cancelled, s.to_string()));
         match cfg.items.iter().find(|x| x.id == it.id) {
-            None => cancelled(t("已经不在编排里（被释放或删除）", "no longer managed (released or removed)")),
-            Some(x) if !x.enabled => cancelled(t("已被暂停", "paused meanwhile")),
-            Some(x) if x.pending => cancelled(t("接管或释放还没完成", "take-over or release in progress")),
+            None => cancelled(t("已从启动计划中移除", "Removed from the startup plan")),
+            Some(x) if !x.enabled => cancelled(t("已禁用", "Disabled")),
+            Some(x) if x.pending => cancelled(t("正在处理更改", "A change is in progress")),
             Some(x) if serde_json::to_string(&x.target).ok() != serde_json::to_string(&it.target).ok() => {
-                Err((ItemState::Blocked, t("启动目标刚被改过，这次没有启动，请再启动一次", "its target was just edited; not started this time, launch it again").into()))
+                Err((ItemState::Blocked, t("应用设置刚刚更改，请重新启动此应用。", "The app's settings just changed. Start it again.").into()))
             }
             _ => Ok(()),
         }
@@ -789,7 +789,7 @@ impl Coordinator {
         let mut handles = vec![];
         for it in items {
             if it.pending {
-                self.emit(&it, ItemState::Blocked, t("接管或释放没有完成，先没有启动", "unfinished take-over or release; not started"), None);
+                self.emit(&it, ItemState::Blocked, t("有未完成的更改，未启动", "Not started because a change is incomplete"), None);
                 self.set_ready(&it.id, false);
                 continue;
             }
@@ -831,7 +831,7 @@ impl Coordinator {
         // 2. Dependencies.
         for key in &it.depends_on {
             let Some(dep) = self.cfg.resolve(key) else {
-                self.emit(it, ItemState::Blocked, tf!("依赖不存在：{}", "missing dependency: {}", key), None);
+                self.emit(it, ItemState::Blocked, tf!("找不到依赖应用：{}", "Required app not found: {}", key), None);
                 return false;
             };
             let in_run = only.map(|o| o.contains(&dep.id)).unwrap_or(true) && dep.enabled;
@@ -842,7 +842,7 @@ impl Coordinator {
                         return false;
                     }
                 } else if !matches!(self.launcher.find_running(dep), Ok(Some(_))) {
-                    self.emit(it, ItemState::Blocked, tf!("依赖没有运行：{}", "dependency not running: {}", dep.name), None);
+                    self.emit(it, ItemState::Blocked, tf!("依赖应用未运行：{}", "Required app isn't running: {}", dep.name), None);
                     return false;
                 }
                 continue;
@@ -854,7 +854,7 @@ impl Coordinator {
                 if let Some(&ok) = g.get(&dep.id) {
                     if !ok {
                         drop(g);
-                        self.emit(it, ItemState::Blocked, tf!("依赖失败：{}", "dependency failed: {}", dep.name), None);
+                        self.emit(it, ItemState::Blocked, tf!("依赖应用启动失败：{}", "Required app failed: {}", dep.name), None);
                         return false;
                     }
                     break;
@@ -862,7 +862,7 @@ impl Coordinator {
                 let now = Instant::now();
                 if now >= deadline || self.cancel.load(Ordering::Relaxed) {
                     drop(g);
-                    self.emit(it, ItemState::TimedOut, tf!("等待依赖超时：{}", "dependency timed out: {}", dep.name), None);
+                    self.emit(it, ItemState::TimedOut, tf!("等待依赖应用超时：{}", "Timed out waiting for: {}", dep.name), None);
                     return false;
                 }
                 g = cv.wait_timeout(g, (deadline - now).min(Duration::from_millis(250))).unwrap().0;
@@ -891,7 +891,7 @@ impl Coordinator {
             if matches!(found, Ok(None)) && !self.windows_grace.is_zero() && self.launcher.windows_starts(it) {
                 let now = Instant::now();
                 let until = now + self.windows_grace.min(deadline.saturating_duration_since(now) / 2);
-                self.emit(it, ItemState::WaitingCondition, t("它的 Windows 自启又被打开了，先等 Windows 启动它", "its Windows entry is on again; leaving it to Windows first"), None);
+                self.emit(it, ItemState::WaitingCondition, t("其 Windows 启动项已重新启用，正在等待 Windows 启动", "Its Windows startup entry is on again; waiting for Windows to start it"), None);
                 while matches!(found, Ok(None)) && Instant::now() < until {
                     if !self.sleep_until(Instant::now() + Duration::from_millis(500)) {
                         self.emit(it, ItemState::Cancelled, "", None);
@@ -907,7 +907,7 @@ impl Coordinator {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    self.emit(it, ItemState::Blocked, tf!("无法确认是否已在运行，为免重复启动没有启动：{}", "cannot tell whether it already runs; not started: {}", e), None);
+                    self.emit(it, ItemState::Blocked, tf!("无法确认应用是否正在运行。为避免重复启动，未启动：{}", "Not started to avoid a second copy, because it's unclear whether the app is running: {}", e), None);
                     return false;
                 }
             }
@@ -920,7 +920,7 @@ impl Coordinator {
                 Attempt::Settled(ok) => return ok,
                 Attempt::LaunchFailed(e) => match waits.next() {
                     Some(w) if Instant::now() + *w < deadline => {
-                        self.emit(it, ItemState::Launching, tf!("没有启动成功，{:.0} 秒后重试：{}", "launch failed, trying again in {:.0} s: {}", w.as_secs_f64(), e), None);
+                        self.emit(it, ItemState::Launching, tf!("启动失败，将在 {:.0} 秒后重试：{}", "Couldn't start. Trying again in {:.0} s: {}", w.as_secs_f64(), e), None);
                         if !self.sleep_until(Instant::now() + *w) {
                             self.emit(it, ItemState::Cancelled, "", None);
                             return false;
@@ -974,7 +974,7 @@ impl Coordinator {
                 Err(e) => {
                     drop(lock);
                     self.give_slot();
-                    self.emit(it, ItemState::Blocked, tf!("无法确认是否已在运行，为免重复启动没有启动：{}", "cannot tell whether it already runs; not started: {}", e), None);
+                    self.emit(it, ItemState::Blocked, tf!("无法确认应用是否正在运行。为避免重复启动，未启动：{}", "Not started to avoid a second copy, because it's unclear whether the app is running: {}", e), None);
                     return Settled(false);
                 }
             }
@@ -986,7 +986,7 @@ impl Coordinator {
             if cancelled {
                 self.emit(it, ItemState::Cancelled, "", None);
             } else {
-                self.emit(it, ItemState::TimedOut, t("轮到它时已经超过时限，没有启动", "its turn came after the time limit; not started"), None);
+                self.emit(it, ItemState::TimedOut, t("等待超时，未启动", "Not started because the time limit was reached"), None);
             }
             return Settled(false);
         }
@@ -1028,11 +1028,11 @@ impl Coordinator {
             match failed {
                 None if Instant::now() <= deadline => return true,
                 None => {
-                    self.emit(it, ItemState::TimedOut, t("就绪检查超过了时限", "readiness check passed the deadline"), None);
+                    self.emit(it, ItemState::TimedOut, t("未在限定时间内就绪", "Didn't become ready in time"), None);
                     return false;
                 }
                 Some(c) if Instant::now() >= deadline => {
-                    self.emit(it, ItemState::TimedOut, tf!("{} 后来又不成立了", "{} stopped holding", c), None);
+                    self.emit(it, ItemState::TimedOut, tf!("条件不再满足：{}", "Condition no longer met: {}", c), None);
                     return false;
                 }
                 Some(_) => {}
@@ -1076,6 +1076,27 @@ impl Coordinator {
 }
 
 // ---------------------------------------------------------------- persistence
+
+/// A run that is still going on, for a window that watches it. The final `persist` replaces this file.
+pub fn save_progress(s: &Mutex<RunSummary>) {
+    // Held while writing, so an older state never lands on top of a newer one.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap();
+    let (id, text) = {
+        let s = s.lock().unwrap();
+        (s.run_id.clone(), serde_json::to_string(&*s).unwrap_or_default())
+    };
+    let dir = paths::sessions_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let tmp = dir.join(format!("{id}.progress"));
+    if std::fs::write(&tmp, text).is_err() || std::fs::rename(&tmp, dir.join(format!("{id}.json"))).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+pub fn load_run(id: &str) -> Option<RunSummary> {
+    std::fs::read_to_string(paths::sessions_dir().join(format!("{id}.json"))).ok().and_then(|s| serde_json::from_str(&s).ok())
+}
 
 pub fn persist(s: &RunSummary) {
     paths::ensure();

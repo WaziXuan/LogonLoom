@@ -92,7 +92,8 @@ fn main() {
         }
         "--ui" => {
             let shot = args.iter().position(|a| a == "--shot").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from);
-            ui::run(shot);
+            let opt = |k: &str| args.iter().find_map(|a| a.strip_prefix(k).map(str::to_string));
+            ui::run(ui::Options { shot, theme: opt("--theme="), size: opt("--size="), tab: opt("--tab="), play: opt("--play=").zip(opt("--root=")), glass: args.iter().any(|a| a == "--glass") });
             0
         }
         "--help" | "-h" | "/?" => {
@@ -259,11 +260,14 @@ pub fn launch_now(only: Option<Vec<String>>, run_id: Option<String>) -> Result<o
         None => None,
         Some(o) => Some(o.iter().map(|k| m.resolve(k).map(|i| i.id.clone()).ok_or_else(|| format!("no managed item '{k}'"))).collect::<Result<_, _>>()?),
     };
-    let c = Arc::new(orchestrate::Coordinator::new(m, Arc::new(orchestrate::SilentLauncher), Arc::new(orchestrate::NetChecker), chrono::Local::now(), "manual", "launch-managed"));
+    let mut c = orchestrate::Coordinator::new(m, Arc::new(orchestrate::SilentLauncher), Arc::new(orchestrate::NetChecker), chrono::Local::now(), "manual", "launch-managed");
     if let Some(id) = run_id {
         c.summary.lock().unwrap().run_id = id;
+        // The window follows this run while it goes on.
+        let sm = Arc::clone(&c.summary);
+        c.on_event = Some(Arc::new(move |_| orchestrate::save_progress(&sm)));
     }
-    let s = c.run(ids.as_deref());
+    let s = Arc::new(c).run(ids.as_deref());
     orchestrate::persist(&s);
     for e in &s.events {
         println!("+{:>6.2}s  {:<24} {:<18} {}", e.offset, e.item_name, e.state.label(), e.detail);

@@ -272,9 +272,9 @@ pub mod facts {
             data.dwStateAction = WTD_STATEACTION_CLOSE;
             let _ = WinVerifyTrust(HWND(-1isize as _), &mut action, &mut data as *mut _ as _);
             match r as u32 {
-                0 => t("已签名", "signed").into(),
-                0x800B0100 => t("未签名", "unsigned").into(),
-                _ => tf!("签名无效 0x{:08X}", "bad signature 0x{:08X}", r as u32),
+                0 => t("已签名", "Signed").into(),
+                0x800B0100 => t("未签名", "Unsigned").into(),
+                _ => tf!("签名无效 (0x{:08X})", "Invalid signature (0x{:08X})", r as u32),
             }
         }
     }
@@ -288,7 +288,7 @@ pub struct ScanOptions<'a> {
     pub managed_origin_ids: &'a [String],
 }
 
-#[derive(Default)]
+#[derive(Serialize, Deserialize, Default)]
 pub struct ScanResult {
     pub entries: Vec<StartupEntry>,
     pub errors: Vec<String>,
@@ -300,14 +300,42 @@ pub const SELF_TASK_ID: &str = r"task:\logonloom";
 pub fn scan(opt: &ScanOptions) -> ScanResult {
     let started = std::time::Instant::now();
     let mut r = ScanResult::default();
-    scan_run(&mut r);
-    scan_folders(&mut r);
-    scan_tasks(&mut r);
-    scan_services(&mut r);
-    scan_special(&mut r);
-    for e in r.entries.iter_mut() {
-        finish(e, opt);
+    // The slow sources (Task Scheduler, WMI) run next to the registry ones; the order of the results is fixed.
+    let part = |f: &dyn Fn(&mut ScanResult)| {
+        tasks::com_init();
+        let mut r = ScanResult::default();
+        f(&mut r);
+        r
+    };
+    let parts = std::thread::scope(|s| {
+        [
+            s.spawn(|| part(&|r| {
+                scan_run(r);
+                scan_folders(r);
+            })),
+            s.spawn(|| part(&scan_tasks)),
+            s.spawn(|| part(&|r| {
+                scan_services(r);
+                scan_special(r);
+            })),
+            s.spawn(|| part(&scan_wmi)),
+        ]
+        .map(|h| h.join().unwrap_or_default())
+    });
+    for p in parts {
+        r.entries.extend(p.entries);
+        r.errors.extend(p.errors);
     }
+    // File checks and version info (and signatures, when asked for).
+    let n = (r.entries.len() / 6).max(1);
+    std::thread::scope(|s| {
+        for c in r.entries.chunks_mut(n) {
+            s.spawn(|| {
+                tasks::com_init();
+                c.iter_mut().for_each(|e| finish(e, opt));
+            });
+        }
+    });
     r.entries.sort_by(|a, b| (a.tier, a.name.to_lowercase()).cmp(&(b.tier, b.name.to_lowercase())));
     r.took_ms = started.elapsed().as_millis();
     r
@@ -423,7 +451,7 @@ fn scan_tasks(r: &mut ScanResult) {
     let list = match tasks::all() {
         Ok(l) => l,
         Err(e) => {
-            r.errors.push(tf!("读取计划任务失败：{}", "Task Scheduler: {}", e));
+            r.errors.push(tf!("无法读取计划任务：{}", "Couldn't read scheduled tasks: {}", e));
             return;
         }
     };
@@ -438,7 +466,7 @@ fn scan_tasks(r: &mut ScanResult) {
         }
         let a0 = ti.exec_actions.first().cloned().unwrap_or_default();
         let raw = if ti.exec_actions.is_empty() {
-            tf!("（{} 个非程序动作）", "({} non-exec actions)", ti.other_actions)
+            tf!("（{} 个非程序操作）", "({} non-program actions)", ti.other_actions)
         } else {
             ti.exec_actions.iter().map(|a| format!("{} {}", core::quote(&expand_env(a.path.trim().trim_matches('"'))), a.args).trim().to_string()).collect::<Vec<_>>().join(" && ")
         };
@@ -470,16 +498,16 @@ fn scan_tasks(r: &mut ScanResult) {
                 11 => t("会话变化", "session change").into(),
                 x => format!("#{x}"),
             };
-            format!("{n}{}{}", if delay.is_empty() { String::new() } else { format!(" +{delay}") }, if *en { "" } else { t("(停用)", "(off)") })
+            format!("{n}{}{}", if delay.is_empty() { String::new() } else { format!(" +{delay}") }, if *en { "" } else { t("（已禁用）", "(disabled)") })
         }).collect();
         e.extra = format!("{}{}", trig.join(", "), if ti.highest { t("；最高权限", "; highest privileges") } else { "" });
         e.extra.push_str(&match ti.last_run {
             Some(lr) => tf!("；上次 {} {}", "; last {} {}", lr.format("%m-%d %H:%M:%S"), tasks::result_text(ti.last_result)),
-            None => t("；从没运行过", "; never run").to_string(),
+            None => t("；从未运行", "; never run").to_string(),
         });
         // Health.
         if ti.enabled && ti.last_run.is_some() && tasks::is_failure(ti.last_result) {
-            e.warn(Health::Error, tf!("上次运行失败：{}", "last run failed: {}", tasks::result_text(ti.last_result)));
+            e.warn(Health::Error, tf!("上次运行失败：{}", "Last run failed: {}", tasks::result_text(ti.last_result)));
         }
         if ti.enabled && startupish {
             let mut expect = None;
@@ -497,7 +525,7 @@ fn scan_tasks(r: &mut ScanResult) {
                 let grace = chrono::Duration::minutes(3);
                 let ran = ti.last_run.map(|lr| lr >= due - chrono::Duration::seconds(5)).unwrap_or(false);
                 if !ran && now > due + grace {
-                    e.warn(Health::Warning, t("这次开机/登录后应该运行但没有运行", "should have run after this boot/logon but did not"));
+                    e.warn(Health::Warning, t("此任务应在本次登录后运行，但未运行", "Should have run after this sign-in, but didn't"));
                 }
             }
         }
@@ -530,7 +558,7 @@ fn scan_services(r: &mut ScanResult) {
         e.extra = format!("{}{}", if delayed == 1 { t("延迟启动", "delayed") } else { t("自动", "automatic") }, match status.get(&name.to_lowercase()) {
             Some(4) => t("；运行中", "; running"),
             Some(1) => t("；已停止", "; stopped"),
-            Some(_) => t("；状态变化中", "; pending"),
+            Some(_) => t("；状态正在更改", "; pending"),
             None => "",
         });
         e.elevated = true;
@@ -570,7 +598,7 @@ fn scan_special(r: &mut ScanResult) {
             let val: String = k.get_value(v).unwrap_or_default();
             if !val.is_empty() && val.trim().to_lowercase() != default {
                 let mut e = StartupEntry::new(SourceKind::Special, true, format!("winlogon:{}", v.to_lowercase()), r"HKLM\...\Winlogon".into(), v.into(), format!("Winlogon {v}"), val, "Winlogon".into());
-                e.warn(Health::Warning, t("不是 Windows 默认值", "not the Windows default"));
+                e.warn(Health::Warning, t("与 Windows 默认值不同", "Different from the Windows default"));
                 r.entries.push(e);
             }
         }
@@ -599,12 +627,11 @@ fn scan_special(r: &mut ScanResult) {
                 }
                 let mut e = StartupEntry::new(SourceKind::Special, true, format!("ifeo:{}", sub.to_lowercase()), r"HKLM\...\Image File Execution Options".into(), sub.clone(),
                     tf!("{} 的调试器", "Debugger for {}", sub), dbg, "IFEO".into());
-                e.warn(Health::Info, t("运行这个程序时会改为启动调试器", "launching this program starts the debugger instead"));
+                e.warn(Health::Info, t("启动此应用时将改为运行调试器", "Starting this app runs the debugger instead"));
                 r.entries.push(e);
             }
         }
     }
-    scan_wmi(r);
 }
 
 fn scan_wmi(r: &mut ScanResult) {
@@ -640,7 +667,7 @@ fn scan_wmi(r: &mut ScanResult) {
             if consumer.contains("SCM Event Log Consumer") {
                 e.tier = Tier::Windows;
             } else {
-                e.warn(Health::Warning, t("WMI 永久订阅常被恶意软件用来自启，请确认认识它", "WMI subscriptions are a common malware persistence trick; make sure you recognise it"));
+                e.warn(Health::Warning, t("恶意软件可能利用 WMI 永久订阅自动启动。请确认来源可信。", "Malware can use WMI subscriptions to start automatically. Make sure you trust the source."));
             }
             r.entries.push(e);
         }
@@ -675,22 +702,22 @@ fn finish(e: &mut StartupEntry, opt: &ScanOptions) {
             e.publisher = company;
             e.signature = sig;
         } else if e.file == FileState::Missing && e.kind != SourceKind::Special {
-            e.warn(Health::Error, t("程序文件不存在", "program file is missing"));
+            e.warn(Health::Error, t("找不到程序文件", "Program file not found"));
         }
     }
     if e.ambiguous_path {
         let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_lowercase();
         let on_sys = e.exe.as_deref().map(|x| x.to_lowercase().starts_with(&sys_drive)).unwrap_or(true);
-        if on_sys { e.warn(Health::Info, t("路径含空格但没加引号", "unquoted path with spaces")); } else { e.warn(Health::Warning, t("路径含空格但没加引号，且不在系统盘：别人可在盘根放同名程序劫持", "unquoted path with spaces on a non-system drive: hijackable")); }
+        if on_sys { e.warn(Health::Info, t("路径包含空格，但未使用引号", "The path contains spaces but has no quotes")); } else { e.warn(Health::Warning, t("路径包含空格但未使用引号，且不在系统驱动器上，可能被其他程序冒用", "The path contains spaces, has no quotes and isn't on the system drive, so another program could take its place")); }
     }
     if e.state == NativeState::Unknown {
-        e.warn(Health::Info, t("开关数据格式不认识", "unrecognised StartupApproved data"));
+        e.warn(Health::Info, t("无法识别此项目的状态数据。", "The state of this item isn't recognized."));
     }
     // Capabilities.
     match e.kind {
         SourceKind::Run | SourceKind::StartupFolder => {
             if e.machine {
-                e.toggle_block = t("属于全部用户，需要管理员权限（下个版本支持）", "machine-wide entry; needs admin (next version)").into();
+                e.toggle_block = t("此项目适用于所有用户，更改需要管理员权限。暂不支持。", "This item applies to all users and needs administrator rights, which isn't supported yet.").into();
             } else {
                 e.can_toggle = true;
                 e.can_take_over = e.exe.is_some() || e.kind == SourceKind::StartupFolder;
@@ -699,16 +726,16 @@ fn finish(e: &mut StartupEntry, opt: &ScanOptions) {
         SourceKind::Task => {
             e.can_toggle = !e.location.to_lowercase().starts_with(r"\microsoft\");
             if !e.can_toggle {
-                e.toggle_block = t("Windows 自带任务，不提供开关", "built-in Windows task").into();
+                e.toggle_block = t("此任务由 Windows 管理。", "This task is managed by Windows.").into();
             }
             if e.id == SELF_TASK_ID {
                 e.can_toggle = false;
-                e.toggle_block = t("LogonLoom 自己的任务，请在设置里开关", "LogonLoom's own task; use Settings").into();
+                e.toggle_block = t("请在 LogonLoom 的“设置”中更改。", "Change this in LogonLoom Settings.").into();
             }
         }
-        SourceKind::RunOnce => e.toggle_block = t("只运行一次的项目，只读", "RunOnce is read-only").into(),
-        SourceKind::Service => e.toggle_block = t("服务需要管理员权限（下个版本支持）", "services need admin (next version)").into(),
-        SourceKind::Special => e.toggle_block = t("特殊入口，只读", "special entry, read-only").into(),
+        SourceKind::RunOnce => e.toggle_block = t("此项目仅运行一次，为只读。", "This item runs only once and is read-only.").into(),
+        SourceKind::Service => e.toggle_block = t("更改服务需要管理员权限。暂不支持。", "Changing services needs administrator rights, which isn't supported yet.").into(),
+        SourceKind::Special => e.toggle_block = t("此项目为只读。", "This item is read-only.").into(),
     }
     // Tier.
     e.managed = opt.managed_origin_ids.iter().any(|m| m == &e.id);
@@ -719,7 +746,7 @@ fn finish(e: &mut StartupEntry, opt: &ScanOptions) {
     }
     if e.managed {
         if e.state == NativeState::Enabled {
-            e.warn(Health::Warning, t("已由 LogonLoom 接管，但 Windows 自启又被打开了（会启动两次）", "managed by LogonLoom but its Windows autostart is on again"));
+            e.warn(Health::Warning, t("此应用由启动计划管理，但其 Windows 启动项已重新启用，可能会启动两次。", "Managed by the startup plan, but its Windows startup entry is on again. It might start twice."));
         }
     }
     e.fingerprint = e.raw_command.to_lowercase();

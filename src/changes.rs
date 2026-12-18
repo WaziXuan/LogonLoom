@@ -66,7 +66,7 @@ impl Switch {
     }
     pub fn describe(&self) -> String {
         if let Some(p) = &self.task_path {
-            return format!("{p}: {}", if self.task_enabled == Some(true) { t("启用", "enabled") } else { t("停用", "disabled") });
+            return format!("{p}: {}", if self.task_enabled == Some(true) { t("启用", "Enable") } else { t("禁用", "Disable") });
         }
         approved::hex(self.data_bytes().as_deref())
     }
@@ -107,8 +107,8 @@ pub fn capture(e: &StartupEntry) -> Result<Switch, String> {
             Ok(Switch { task_path: Some(e.location.clone()), task_enabled: Some(en), ..Default::default() })
         }
         _ => {
-            let a = e.approved.clone().ok_or_else(|| t("这个入口没有开关", "this entry has no switch").to_string())?;
-            let d = approved::try_read(&a).map_err(|x| tf!("读不到开关状态：{}", "cannot read the switch: {}", x))?;
+            let a = e.approved.clone().ok_or_else(|| t("此项目不支持启用或禁用。", "This item can't be enabled or disabled.").to_string())?;
+            let d = approved::try_read(&a).map_err(|x| tf!("无法读取当前状态：{}", "Couldn't read the current state: {}", x))?;
             Ok(Switch { approved: Some(a), data: d.map(|x| b64::enc(&x)), ..Default::default() })
         }
     }
@@ -121,7 +121,7 @@ pub fn read_like(s: &Switch) -> Result<Switch, String> {
         return Ok(Switch { task_path: Some(p.clone()), task_enabled: Some(en), ..Default::default() });
     }
     let a = s.approved.clone().ok_or("empty switch")?;
-    let d = approved::try_read(&a).map_err(|x| tf!("读不到开关状态：{}", "cannot read the switch: {}", x))?;
+    let d = approved::try_read(&a).map_err(|x| tf!("无法读取当前状态：{}", "Couldn't read the current state: {}", x))?;
     Ok(Switch { approved: Some(a), data: d.map(|x| b64::enc(&x)), ..Default::default() })
 }
 
@@ -143,7 +143,7 @@ pub fn target(before: &Switch, enabled: bool) -> Switch {
 
 pub fn set_enabled(e: &StartupEntry, enabled: bool, action: Action, managed_item: Option<&str>, note: &str) -> Result<Record, String> {
     if !e.can_toggle {
-        return Err(if e.toggle_block.is_empty() { t("这个入口不能开关", "cannot toggle").into() } else { e.toggle_block.clone() });
+        return Err(if e.toggle_block.is_empty() { t("无法启用或禁用此项目。", "This item can't be enabled or disabled.").into() } else { e.toggle_block.clone() });
     }
 
     let before = capture(e)?;
@@ -159,11 +159,11 @@ pub fn write(entry_id: &str, name: &str, source: &str, action: Action, before: S
         before: before.clone(), after: after.clone(), managed_item: managed_item.map(Into::into), undo_of: undo_of.map(Into::into), note: note.into(), error: String::new(),
     };
     // Refuse to change anything we could not record first.
-    core::append_jsonl(&paths::changes(), &rec).map_err(|e| tf!("无法写入变更记录，未做修改：{}", "cannot write the change log, nothing changed: {}", e))?;
+    core::append_jsonl(&paths::changes(), &rec).map_err(|e| tf!("无法写入更改历史记录，未进行更改：{}", "Nothing was changed because the change history couldn't be written: {}", e))?;
     let result = apply(&after).and_then(|_| {
         let now = read_like(&after)?;
         if now.is_enabled() != after.is_enabled() || (now.task_path.is_none() && now.data != after.data) {
-            return Err(tf!("写入后读回的值不对：{}", "read-back mismatch: {}", now.describe()));
+            return Err(tf!("无法验证更改：{}", "Couldn't verify the change: {}", now.describe()));
         }
         Ok(())
     });
@@ -234,12 +234,12 @@ pub fn judge_release(a: &Switch, b: &Switch, c: &Switch) -> Verdict {
 }
 
 pub fn undo(op_id: &str) -> Result<String, String> {
-    let rec = history().into_iter().find(|r| r.op_id == op_id).ok_or(t("找不到这条记录", "record not found"))?;
+    let rec = history().into_iter().find(|r| r.op_id == op_id).ok_or(t("找不到此记录。", "Record not found."))?;
     if rec.status != Status::Completed {
-        return Err(t("只有已完成的修改可以撤销", "only completed changes can be undone").into());
+        return Err(t("只能撤销已完成的更改。", "Only completed changes can be undone.").into());
     }
     if matches!(rec.action, Action::TakeOver | Action::Release) {
-        return Err(t("接管/释放请在「启动编排」里用「释放」处理", "use Release in the orchestration tab").into());
+        return Err(t("请在启动计划中使用“还原”。", "Use Restore in the startup plan.").into());
     }
     // Serialised with take-over, release and auto-reclaim.
     let _op = crate::takeover::op_lock()?;
@@ -259,19 +259,19 @@ pub fn undo(op_id: &str) -> Result<String, String> {
             Ok(())
         })
         .map(|_| ())
-        .map_err(|e| tf!("Windows 自启已恢复，但没能暂停 LogonLoom 里的这一项：{}", "The Windows entry is back on, but the LogonLoom item could not be paused: {}", e))
+        .map_err(|e| tf!("Windows 启动项已启用，但无法禁用启动计划中的对应项目：{}", "The Windows startup entry is on, but the startup plan item couldn't be disabled: {}", e))
     };
     match verdict {
-        Verdict::Conflict => Err(tf!("这个开关之后被别的程序改过（现在是 {}），为避免覆盖没有撤销。", "Changed by something else since (now {}); not undone.", now.describe())),
+        Verdict::Conflict => Err(tf!("此设置已被其他应用更改（当前为 {}）。为避免覆盖，未执行撤销。", "Another app changed this setting (now {}), so it wasn't undone.", now.describe())),
         Verdict::AlreadyRestored => {
-            write(&rec.entry_id, &rec.entry_name, &rec.source, Action::Undo, now.clone(), now, rec.managed_item.as_deref(), Some(&rec.op_id), t("已是原状态", "already original"))?;
+            write(&rec.entry_id, &rec.entry_name, &rec.source, Action::Undo, now.clone(), now, rec.managed_item.as_deref(), Some(&rec.op_id), t("已是原状态", "Already in the original state"))?;
             pause()?;
-            Ok(t("已经是修改前的状态了。", "Already in the original state.").into())
+            Ok(t("已是更改前的状态。", "Already in the original state.").into())
         }
         Verdict::Restore => {
             write(&rec.entry_id, &rec.entry_name, &rec.source, Action::Undo, now, rec.before.clone(), rec.managed_item.as_deref(), Some(&rec.op_id), "")?;
             pause()?;
-            Ok(if rec.action == Action::AutoReclaim { t("已撤销：改由 Windows 启动，LogonLoom 里的这一项已暂停。", "Undone: Windows starts it again; the LogonLoom item is paused.") } else { t("已撤销。", "Undone.") }.into())
+            Ok(if rec.action == Action::AutoReclaim { t("已撤销更改。此应用由 Windows 启动，启动计划中的对应项目已禁用。", "Change undone. Windows starts this app, and it's disabled in the startup plan.") } else { t("已撤销更改。", "Change undone.") }.into())
         }
     }
 }
@@ -285,10 +285,10 @@ pub fn recover_pending() -> Vec<String> {
         fixed.at = Local::now();
         if now.is_enabled() == r.after.is_enabled() {
             fixed.status = Status::Completed;
-            fixed.note = t("程序意外退出后确认已生效", "confirmed after crash").into();
+            fixed.note = t("LogonLoom 意外退出后，已确认更改生效", "Confirmed after an unexpected exit").into();
         } else {
             fixed.status = Status::Failed;
-            fixed.error = t("程序意外退出，修改没有生效", "crashed before the change took effect").into();
+            fixed.error = t("LogonLoom 意外退出，更改未生效", "Not applied because of an unexpected exit").into();
         }
         let _ = core::append_jsonl(&paths::changes(), &fixed);
         notes.push(format!("{}: {:?}", r.entry_name, fixed.status));

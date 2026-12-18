@@ -76,7 +76,7 @@ pub fn restart_tray() -> Result<(), String> {
         // Its lock, not its window: the window goes first while a run may still be finishing.
         while tray_lock_held() {
             if Instant::now() > until {
-                return Err(t("旧托盘还没有退出（可能还在启动程序），稍后再试", "The old tray has not left yet (it may still be launching); try again later").into());
+                return Err(t("正在启动应用，暂时无法重启后台程序。请稍后重试。", "Apps are still starting, so the background app can't restart yet. Try again later.").into());
             }
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -90,7 +90,7 @@ pub fn restart_tray() -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    Err(t("新托盘没有启动成功，请从开始菜单或安装目录打开 LogonLoom", "The new tray did not start; open LogonLoom again").into())
+    Err(t("无法重启后台程序。请从“开始”菜单打开 LogonLoom。", "Couldn't restart the background app. Open LogonLoom from the Start menu.").into())
 }
 
 /// Let the tray of this session show the message (a logon run done by a second process has no tray icon).
@@ -111,6 +111,7 @@ fn hand_over(title: &str, text: &str) -> bool {
 
 /// Show a balloon notification from any thread.
 pub fn notify(title: &str, text: &str) {
+    NOTE_RUN.store(false, Ordering::SeqCst);
     if HWND_RAW.load(Ordering::SeqCst) == 0 {
         if !hand_over(title, text) {
             // No tray that can show it: a plain message box is better than silence.
@@ -136,10 +137,26 @@ fn set_tip(s: String) {
 }
 
 pub fn spawn_ui() {
+    open_window(false);
+}
+
+/// The last notification was about a run that went wrong: clicking it opens the timeline.
+static NOTE_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn open_window(timeline: bool) {
     use std::os::windows::process::CommandExt;
-    if let Err(e) = std::process::Command::new(paths::exe()).arg("--ui").creation_flags(0x0800_0000).spawn() {
+    // An open window comes to the front at once, without starting a process.
+    if crate::ui::show_existing() {
+        return;
+    }
+    let mut c = std::process::Command::new(paths::exe());
+    c.arg("--ui");
+    if timeline {
+        c.arg("--tab=timeline");
+    }
+    if let Err(e) = c.creation_flags(0x0800_0000).spawn() {
         core::log(format!("cannot open the window: {e}"));
-        notify(t("打不开管理窗口", "Cannot open the window"), &e.to_string());
+        notify(t("无法打开 LogonLoom", "Couldn't open LogonLoom"), &e.to_string());
     }
 }
 
@@ -186,7 +203,7 @@ pub fn run(autostart: bool) -> i32 {
         return 1;
     }
     if !recovered.is_empty() {
-        notify(t("已补完中断的接管/释放", "Finished an interrupted take-over/release"), &recovered.join("\n"));
+        notify(t("已完成之前中断的更改", "Finished an interrupted change"), &recovered.join("\n"));
     }
     if autostart {
         RUNS.lock().unwrap().push(std::thread::spawn(autostart_run));
@@ -239,7 +256,7 @@ fn autostart_run() {
         Ok(c) => c,
         Err(e) => {
             core::log(format!("autostart: {e}"));
-            notify(t("启动编排没有运行", "Orchestration did not run"), &e);
+            notify(t("无法运行启动计划", "Couldn't run the startup plan"), &e);
             return;
         }
     };
@@ -264,10 +281,11 @@ fn autostart_run() {
 pub fn report_run(s: &orchestrate::RunSummary) {
     let bad: Vec<String> = s.events.iter().filter(|e| e.state.is_bad()).map(|e| format!("{}：{} {}", e.item_name, e.state.label(), e.detail)).collect();
     if !bad.is_empty() {
-        notify(t("有启动项没有成功", "Some items did not start"), &bad.join("\n"));
+        notify(t("部分应用未能启动", "Some apps couldn't start"), &bad.join("\n"));
+        NOTE_RUN.store(true, Ordering::SeqCst);
     }
     let done = s.last.values().filter(|x| matches!(x, orchestrate::ItemState::Started | orchestrate::ItemState::Ready | orchestrate::ItemState::AlreadyRunning)).count();
-    set_tip(format!("LogonLoom — {}", crate::tf!("本次启动 {} 项，失败 {} 项", "{} started, {} failed", done, bad.len())));
+    set_tip(format!("LogonLoom — {}", crate::tf!("已启动 {} 个应用，{} 个失败", "{} apps started, {} failed", done, bad.len())));
 }
 
 fn tasks_com() {
@@ -282,7 +300,7 @@ fn monitor() {
     // First pass a little later, so logon is not slowed down.
     std::thread::sleep(Duration::from_secs(20));
     loop {
-        check_once();
+        check_once(false);
         // Wait for a change (debounced 3 s) or 15 minutes.
         match rx.recv_timeout(Duration::from_secs(15 * 60)) {
             Ok(()) => {
@@ -295,7 +313,8 @@ fn monitor() {
     }
 }
 
-pub fn check_once() {
+/// `asked`: the user wants to know now, whatever the notification setting. Returns whether there was news.
+pub fn check_once(asked: bool) -> bool {
     let cfg = AppConfig::load();
     core::set_english(cfg.english);
     let r = crate::scan_now(false);
@@ -303,16 +322,18 @@ pub fn check_once() {
     let mut notes = watch::reclaim(&r, &mut m);
     let r = if notes.is_empty() { r } else { crate::scan_now(false) };
     let findings = watch::compare(&r, true);
-    if cfg.notify_new_entries {
+    if cfg.notify_new_entries || asked {
         notes.extend(findings.into_iter().map(|f| f.text));
     }
     if let Some(p) = crate::takeover::self_task_problem() {
         notes.push(p);
     }
-    if !notes.is_empty() {
+    let news = !notes.is_empty();
+    if news {
         notes.truncate(6);
-        notify(t("自启项有变化", "Autostart changed"), &notes.join("\n"));
+        notify(t("启动应用已更改", "Startup apps changed"), &notes.join("\n"));
     }
+    news
 }
 
 // ---------------------------------------------------------------- Win32
@@ -383,10 +404,10 @@ fn show_menu(h: HWND) {
             let _ = AppendMenuW(m, MF_STRING, id, PCWSTR(w.as_ptr()));
         };
         item(ID_OPEN, t("打开 LogonLoom", "Open LogonLoom"));
-        item(ID_LAUNCH, t("立即按编排启动", "Launch managed items now"));
-        item(ID_RESCAN, t("立即检查变化", "Check for changes now"));
+        item(ID_LAUNCH, t("立即启动", "Start now"));
+        item(ID_RESCAN, t("检查更改", "Check for changes"));
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
-        item(ID_EXIT, t("退出托盘（不影响已启动的程序）", "Exit tray (programs keep running)"));
+        item(ID_EXIT, t("退出", "Exit"));
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
         let _ = SetForegroundWindow(h);
@@ -404,9 +425,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         match msg {
             WM_TRAY => {
                 match (lp.0 as u32) & 0xffff {
-                    x if x == WM_LBUTTONUP || x == WM_LBUTTONDBLCLK => spawn_ui(),
+                    // Not the double-click message too: its first click has already opened the window.
+                    x if x == WM_LBUTTONUP => spawn_ui(),
                     x if x == WM_RBUTTONUP || x == WM_CONTEXTMENU => show_menu(h),
-                    x if x == NIN_BALLOONUSERCLICK => spawn_ui(),
+                    x if x == NIN_BALLOONUSERCLICK => open_window(NOTE_RUN.load(Ordering::SeqCst)),
                     _ => {}
                 }
                 LRESULT(0)
@@ -419,7 +441,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             tasks_com();
                             match crate::launch_now(None, None) {
                                 Ok(s) => report_run(&s),
-                                Err(e) => notify(t("没有启动", "Not launched"), &e),
+                                Err(e) => notify(t("未启动", "Not started"), &e),
                             }
                         });
                         let mut runs = RUNS.lock().unwrap();
@@ -429,7 +451,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     ID_RESCAN => {
                         std::thread::spawn(|| {
                             tasks_com();
-                            check_once();
+                            if !check_once(true) {
+                                notify(t("没有更改", "No changes"), t("启动应用自上次检查后没有更改。", "Startup apps haven't changed since the last check."));
+                            }
                         });
                     }
                     ID_EXIT => {

@@ -142,7 +142,8 @@ pub fn read(t: &IRegisteredTask) -> TaskInfo {
     info
 }
 
-/// Every registered task, including hidden ones, recursively.
+/// Every registered task, including hidden ones, recursively; of `\Microsoft\…` only those that run at
+/// boot or logon.
 pub fn all() -> windows::core::Result<Vec<TaskInfo>> {
     let svc = connect()?;
     let mut out = vec![];
@@ -153,12 +154,29 @@ pub fn all() -> windows::core::Result<Vec<TaskInfo>> {
     Ok(out)
 }
 
+fn starts_with_pc(t: &IRegisteredTask) -> bool {
+    unsafe {
+        let Ok(tc) = t.Definition().and_then(|d| d.Triggers()) else { return true };
+        let mut n = 0;
+        let _ = tc.Count(&mut n);
+        (1..=n).any(|i| {
+            let mut ty = TASK_TRIGGER_TYPE2::default();
+            tc.get_Item(i).and_then(|tr| tr.Type(&mut ty)).is_err() || ty.0 == TRIGGER_LOGON || ty.0 == TRIGGER_BOOT
+        })
+    }
+}
+
 unsafe fn walk(folder: &ITaskFolder, out: &mut Vec<TaskInfo>) {
     unsafe {
+        let ms = folder.Path().map(|p| format!("{}\\", String::from_utf16_lossy(&p).to_lowercase()).starts_with(r"\microsoft\")).unwrap_or(false);
         if let Ok(tasks) = folder.GetTasks(TASK_ENUM_HIDDEN.0) {
             let n = tasks.Count().unwrap_or(0);
             for i in 1..=n {
                 if let Ok(t) = tasks.get_Item(&VARIANT::from(i)) {
+                    // Windows ships hundreds of tasks; the ones that do not start with the PC are not read in full.
+                    if ms && !starts_with_pc(&t) {
+                        continue;
+                    }
                     out.push(read(&t));
                 }
             }
@@ -216,10 +234,10 @@ pub fn run_safely(path: &str) -> Result<(), String> {
         let task = get(path).map_err(|e| e.to_string())?;
         let policy = task.Definition().and_then(|d| d.Settings()).and_then(|s| { let mut p = TASK_INSTANCES_PARALLEL; s.MultipleInstances(&mut p).map(|_| p) }).map_err(|e| e.to_string())?;
         if policy == TASK_INSTANCES_STOP_EXISTING {
-            return Err(crate::core::t("这个计划任务设置成「先停止正在运行的实例」，可能会把程序关掉重开，LogonLoom 不运行它。请把任务的「如果此任务已经运行」改成「请勿启动新实例」。", "This task stops its running instance before starting again; LogonLoom will not run it. Set it to 'Do not start a new instance'.").into());
+            return Err(crate::core::t("此计划任务设置为“停止现有实例”，可能会重启正在运行的应用，因此未运行。请将任务的“如果此任务已经运行，以下规则适用”改为“请勿启动新实例”。", "This task is set to stop the existing instance, which could restart a running app, so it wasn't run. Set the task's rule to Do not start a new instance.").into());
         }
         if task.State().map_err(|e| e.to_string())? == TASK_STATE_RUNNING {
-            return Err(crate::core::t("这个计划任务已经在运行", "the task is already running").into());
+            return Err(crate::core::t("此计划任务正在运行", "The task is already running").into());
         }
         task.Run(&VARIANT::default()).map_err(|e| e.to_string())?;
     }
@@ -238,14 +256,14 @@ pub fn result_text(code: i32) -> String {
     match code as u32 {
         0 => crate::core::t("成功", "OK").into(),
         0x41300 => crate::core::t("就绪", "ready").into(),
-        0x41301 => crate::core::t("正在运行", "running").into(),
-        0x41303 => crate::core::t("还没运行过", "has not run").into(),
-        0x41306 => crate::core::t("被终止", "terminated").into(),
-        0x8004131F => crate::core::t("已有实例在运行", "an instance is already running").into(),
-        0x800710E0 => crate::core::t("操作员或管理员拒绝了请求", "refused by operator or administrator").into(),
-        0xC000013A => crate::core::t("被 Ctrl+C 结束", "ended by Ctrl+C").into(),
-        0x80070002 => crate::core::t("找不到文件", "file not found").into(),
-        0x80070005 => crate::core::t("拒绝访问", "access denied").into(),
+        0x41301 => crate::core::t("正在运行", "Running").into(),
+        0x41303 => crate::core::t("尚未运行", "Has not run yet").into(),
+        0x41306 => crate::core::t("已终止", "Terminated").into(),
+        0x8004131F => crate::core::t("已有实例正在运行", "An instance is already running").into(),
+        0x800710E0 => crate::core::t("操作员或管理员已拒绝请求", "Refused by an operator or administrator").into(),
+        0xC000013A => crate::core::t("已通过 Ctrl+C 终止", "Ended by Ctrl+C").into(),
+        0x80070002 => crate::core::t("找不到文件", "File not found").into(),
+        0x80070005 => crate::core::t("拒绝访问", "Access denied").into(),
         c => format!("0x{c:08X}"),
     }
 }
