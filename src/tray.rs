@@ -24,6 +24,7 @@ const ID_OPEN: usize = 1;
 const ID_LAUNCH: usize = 2;
 const ID_RESCAN: usize = 3;
 const ID_LAST: usize = 4;
+const ID_UPDATE: usize = 5;
 const ID_EXIT: usize = 9;
 
 static HWND_RAW: AtomicIsize = AtomicIsize::new(0);
@@ -47,18 +48,27 @@ fn tray_title() -> String {
 
 /// The running tray of this session: (window, is it the same build as this process?).
 pub fn find_tray() -> Option<(HWND, bool)> {
-    let class = core::wide("LogonLoomTray");
+    tray_window().map(|(h, title)| (h, title == tray_title()))
+}
+
+/// Does a tray run whose build is not the one on disk?
+pub fn is_outdated() -> bool {
+    tray_window().is_some_and(|(_, title)| !title.ends_with(&core::disk_build_id()))
+}
+
+fn tray_window() -> Option<(HWND, String)> {
+    let class = core::wide(&core::own_name("LogonLoomTray"));
     unsafe {
         let h = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()).ok()?;
         let mut buf = [0u16; 128];
         let _ = GetWindowTextW(h, &mut buf);
-        Some((h, core::from_wide(&buf) == tray_title()))
+        Some((h, core::from_wide(&buf)))
     }
 }
 
 fn tray_lock_held() -> bool {
     use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
-    let name = core::wide("Local\\LogonLoom.Tray");
+    let name = core::wide(&core::own_name("Local\\LogonLoom.Tray"));
     match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name.as_ptr())) } {
         Ok(h) => {
             let _ = unsafe { windows::Win32::Foundation::CloseHandle(h) };
@@ -68,7 +78,8 @@ fn tray_lock_held() -> bool {
     }
 }
 
-/// For the window, on the user's click: ask the tray to leave (it finishes a run first) and start this build.
+/// For the window, on the user's click: ask the tray to leave (it finishes a run first) and start the build on disk,
+/// which may be newer than the window asking.
 pub fn restart_tray() -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     if let Some((h, _)) = find_tray() {
@@ -86,7 +97,7 @@ pub fn restart_tray() -> Result<(), String> {
     std::process::Command::new(paths::exe()).arg("--tray").creation_flags(0x0800_0000).spawn().map(|_| ()).map_err(|e| e.to_string())?;
     // Its window appears within a moment; report success only then.
     for _ in 0..50 {
-        if find_tray().is_some_and(|(_, same)| same) {
+        if find_tray().is_some() && !is_outdated() {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -112,7 +123,7 @@ fn hand_over(title: &str, text: &str) -> bool {
 
 /// Show a balloon notification from any thread.
 pub fn notify(title: &str, text: &str) {
-    NOTE_RUN.store(false, Ordering::SeqCst);
+    NOTE_GO.store(0, Ordering::SeqCst);
     if HWND_RAW.load(Ordering::SeqCst) == 0 {
         if !hand_over(title, text) {
             // No tray that can show it: a plain message box is better than silence.
@@ -138,22 +149,24 @@ fn set_tip(s: String) {
 }
 
 pub fn spawn_ui() {
-    open_window(false);
+    open_window(0);
 }
 
-/// The last notification was about a run that went wrong: clicking it opens the timeline.
-static NOTE_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// What clicking the last notification shows: a place in the window (`ui::GO_…`), 0 = just the window.
+static NOTE_GO: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn open_window(timeline: bool) {
+fn open_window(go: usize) {
     use std::os::windows::process::CommandExt;
     // An open window comes to the front at once, without starting a process.
-    if if timeline { crate::ui::show_existing_timeline() } else { crate::ui::show_existing() } {
+    if crate::ui::show_existing_at(go) {
         return;
     }
     let mut c = std::process::Command::new(paths::exe());
     c.arg("--ui");
-    if timeline {
-        c.arg("--tab=timeline");
+    match go {
+        crate::ui::GO_TIMELINE => _ = c.arg("--tab=timeline"),
+        crate::ui::GO_UPDATE => _ = c.arg("--tab=update"),
+        _ => {}
     }
     if let Err(e) = c.creation_flags(0x0800_0000).spawn() {
         core::log(format!("cannot open the window: {e}"));
@@ -165,7 +178,7 @@ fn open_window(timeline: bool) {
 pub fn run(autostart: bool) -> i32 {
     let started = Instant::now();
     unsafe {
-        let name = core::wide("Local\\LogonLoom.Tray");
+        let name = core::wide(&core::own_name("Local\\LogonLoom.Tray"));
         let m = match CreateMutexW(None, true, PCWSTR(name.as_ptr())) {
             Ok(m) => m,
             Err(e) => {
@@ -211,6 +224,13 @@ pub fn run(autostart: bool) -> i32 {
     }
 
     std::thread::spawn(monitor);
+    std::thread::spawn(|| {
+        crate::update::clean_up();
+        crate::update::watch(|r| {
+            notify(&crate::tf!("LogonLoom {} 可用", "LogonLoom {} is available", r.version), t("选择此通知可查看新增内容并更新。", "Select this notification to see what's new and update."));
+            NOTE_GO.store(crate::ui::GO_UPDATE, Ordering::SeqCst);
+        });
+    });
     core::log(format!("tray ready in {} ms", started.elapsed().as_millis()));
     if !autostart && std::env::args().len() <= 1 {
         spawn_ui();
@@ -299,7 +319,7 @@ pub fn report_run(s: &orchestrate::RunSummary) {
     let bad: Vec<String> = s.events.iter().filter(|e| e.state.is_bad()).map(|e| format!("{}：{} {}", e.item_name, e.state.label(), e.detail)).collect();
     if !bad.is_empty() {
         notify(t("部分应用未能启动", "Some apps couldn't start"), &bad.join("\n"));
-        NOTE_RUN.store(true, Ordering::SeqCst);
+        NOTE_GO.store(crate::ui::GO_TIMELINE, Ordering::SeqCst);
     }
     let done = s.last.values().filter(|x| matches!(x, orchestrate::ItemState::Started | orchestrate::ItemState::Ready | orchestrate::ItemState::AlreadyRunning)).count();
     set_tip(format!("LogonLoom — {}", crate::tf!("已启动 {} 个应用，{} 个失败", "{} apps started, {} failed", done, bad.len())));
@@ -358,7 +378,7 @@ pub fn check_once(asked: bool) -> bool {
 fn create_window() -> windows::core::Result<()> {
     unsafe {
         let hinst = GetModuleHandleW(None)?;
-        let class = core::wide("LogonLoomTray");
+        let class = core::wide(&core::own_name("LogonLoomTray"));
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst.into(), lpszClassName: PCWSTR(class.as_ptr()), ..Default::default() };
         RegisterClassW(&wc);
         let title = core::wide(&tray_title());
@@ -473,6 +493,9 @@ fn show_menu(h: HWND) {
         if let Some((s, look)) = state_line() {
             put(ID_LAST, &s, look);
         }
+        if let Some(r) = crate::update::Status::load().offered() {
+            item(ID_UPDATE, &crate::tf!("更新到 LogonLoom {}…", "Update to LogonLoom {}…", r.version));
+        }
         // What a left click does, in bold.
         let _ = SetMenuDefaultItem(m, ID_OPEN as u32, 0);
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
@@ -502,7 +525,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     // Not the double-click message too: its first click has already opened the window.
                     x if x == WM_LBUTTONUP => spawn_ui(),
                     x if x == WM_RBUTTONUP || x == WM_CONTEXTMENU => show_menu(h),
-                    x if x == NIN_BALLOONUSERCLICK => open_window(NOTE_RUN.load(Ordering::SeqCst)),
+                    x if x == NIN_BALLOONUSERCLICK => open_window(NOTE_GO.load(Ordering::SeqCst)),
                     _ => {}
                 }
                 LRESULT(0)
@@ -510,7 +533,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_COMMAND => {
                 match wp.0 & 0xffff {
                     ID_OPEN => spawn_ui(),
-                    ID_LAST => open_window(true),
+                    ID_LAST => open_window(crate::ui::GO_TIMELINE),
+                    ID_UPDATE => open_window(crate::ui::GO_UPDATE),
                     ID_LAUNCH => {
                         let h = std::thread::spawn(|| {
                             tasks_com();
@@ -564,7 +588,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if let Some((title, text)) = BALLOON.lock().unwrap().take() {
                     let mut d = nid();
                     d.uFlags = NIF_INFO;
-                    d.dwInfoFlags = NIIF_INFO;
+                    // News of an update can wait until a game or a presentation is over.
+                    d.dwInfoFlags = if NOTE_GO.load(Ordering::SeqCst) == crate::ui::GO_UPDATE { NIIF_INFO | NIIF_RESPECT_QUIET_TIME } else { NIIF_INFO };
                     copy_into(&mut d.szInfoTitle, &title);
                     copy_into(&mut d.szInfo, &text);
                     let _ = Shell_NotifyIconW(NIM_MODIFY, &d);

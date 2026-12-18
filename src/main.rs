@@ -13,6 +13,7 @@ pub mod takeover;
 pub mod tasks;
 pub mod tray;
 pub mod ui;
+pub mod update;
 pub mod watch;
 
 use std::sync::Arc;
@@ -41,6 +42,13 @@ fn main() {
         tasks::com_init();
         std::process::exit(elevate::serve(args.get(1).map(String::as_str).unwrap_or("")));
     }
+    if args.first().map(String::as_str) == Some("--version") {
+        use std::io::Write;
+        core::attach_console();
+        let _ = writeln!(std::io::stdout(), "{VERSION}");
+        std::process::exit(0);
+    }
+    core::build_id();
     paths::ensure();
     let cfg = AppConfig::load();
     core::set_english(cfg.english);
@@ -99,7 +107,7 @@ fn main() {
         "--ui" => {
             let shot = args.iter().position(|a| a == "--shot").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from);
             let opt = |k: &str| args.iter().find_map(|a| a.strip_prefix(k).map(str::to_string));
-            ui::run(ui::Options { shot, theme: opt("--theme="), size: opt("--size="), tab: opt("--tab="), play: opt("--play=").zip(opt("--root=")), glass: args.iter().any(|a| a == "--glass") });
+            ui::run(ui::Options { shot, theme: opt("--theme="), size: opt("--size="), tab: opt("--tab="), play: opt("--play=").zip(opt("--root=")), after: opt("--after=").and_then(|p| p.parse().ok()), glass: args.iter().any(|a| a == "--glass") });
             0
         }
         "--menu-demo" => tray::menu_demo(),

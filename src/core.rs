@@ -36,8 +36,21 @@ macro_rules! tf {
 
 static ROOT: OnceLock<Mutex<PathBuf>> = OnceLock::new();
 
+/// `LOGONLOOM_TEST=<folder>`: a copy with its own data, locks and tray, next to the real one and unseen by it.
+pub fn test_dir() -> Option<PathBuf> {
+    std::env::var_os("LOGONLOOM_TEST").filter(|d| !d.is_empty()).map(PathBuf::from)
+}
+
+/// Name of a lock or a window class of this copy.
+pub fn own_name(name: &str) -> String {
+    format!("{name}{}", if test_dir().is_some() { ".Test" } else { "" })
+}
+
 fn root_cell() -> &'static Mutex<PathBuf> {
     ROOT.get_or_init(|| {
+        if let Some(d) = test_dir() {
+            return Mutex::new(d);
+        }
         let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         Mutex::new(base.join("LogonLoom"))
     })
@@ -182,7 +195,7 @@ impl NamedLock {
     pub fn acquire(name: &str, timeout: std::time::Duration) -> Result<NamedLock, String> {
         use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
         use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
-        let w = wide(&format!("Local\\LogonLoom.{name}"));
+        let w = wide(&own_name(&format!("Local\\LogonLoom.{name}")));
         unsafe {
             let h = CreateMutexW(None, false, windows::core::PCWSTR(w.as_ptr())).map_err(|e| format!("lock {name}: {e}"))?;
             let r = WaitForSingleObject(h, timeout.as_millis().min(u32::MAX as u128 - 1) as u32);
@@ -245,6 +258,7 @@ pub struct AppConfig {
     /// Entry ids the user marked as "mine".
     pub mine_ids: Vec<String>,
     pub notify_new_entries: bool,
+    pub no_update_check: bool,
     pub notes: std::collections::BTreeMap<String, String>,
 }
 
@@ -570,14 +584,17 @@ pub mod procs {
     }
 }
 
-/// Identifies this build of the exe on disk (read once, at start): tells an old tray from a new window.
+/// Identifies the build this process runs. Read once, so `main` asks first thing, before an update can swap the file.
 pub fn build_id() -> &'static str {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    ID.get_or_init(|| {
-        let m = fs::metadata(paths::exe()).ok();
-        let t = m.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
-        format!("{t:x}-{:x}", m.map(|m| m.len()).unwrap_or(0))
-    })
+    ID.get_or_init(disk_build_id)
+}
+
+/// The build that the next start would run.
+pub fn disk_build_id() -> String {
+    let m = fs::metadata(paths::exe()).ok();
+    let t = m.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+    format!("{t:x}-{:x}", m.map(|m| m.len()).unwrap_or(0))
 }
 
 /// Attach to the parent console (for CLI modes of a GUI-subsystem exe).

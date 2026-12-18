@@ -14,6 +14,7 @@ use crate::inventory::{FileState, Health, NativeState, ScanResult, SourceKind, S
 use crate::orchestrate::{self, Condition, Group, ItemState, ManagedConfig, ManagedItem, RunSummary, Target, TargetKind};
 use crate::takeover;
 use crate::tf;
+use crate::update;
 
 /// What to do in the window once a background job is finished.
 type Done = Box<dyn FnOnce(&mut App, &egui::Context) + Send>;
@@ -43,34 +44,36 @@ pub fn show_existing() -> bool {
     true
 }
 
-/// A note left on the window for when it comes to the front: go to the timeline.
-const GO_TIMELINE: windows::core::PCWSTR = windows::core::w!("LogonLoom.Timeline");
+/// A note left on the window for when it comes to the front: where to go.
+const GO: windows::core::PCWSTR = windows::core::w!("LogonLoom.Go");
+pub const GO_TIMELINE: usize = 1;
+pub const GO_UPDATE: usize = 2;
 
-/// From the tray: bring the open window to the front, on its timeline.
-pub fn show_existing_timeline() -> bool {
+/// From the tray: bring the open window to the front, at one of the places above (0 = as it is).
+pub fn show_existing_at(go: usize) -> bool {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SetPropW};
     let (class, title) = (core::wide("Window Class"), core::wide("LogonLoom"));
     unsafe {
-        if let Ok(h) = FindWindowW(windows::core::PCWSTR(class.as_ptr()), windows::core::PCWSTR(title.as_ptr())) {
-            let _ = SetPropW(h, GO_TIMELINE, Some(HANDLE(1 as _)));
+        if go != 0 && let Ok(h) = FindWindowW(windows::core::PCWSTR(class.as_ptr()), windows::core::PCWSTR(title.as_ptr())) {
+            let _ = SetPropW(h, GO, Some(HANDLE(go as _)));
         }
     }
     show_existing()
 }
 
-fn asked_for_timeline() -> bool {
+fn asked_for() -> usize {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::RemovePropW;
     let h = WINDOW.load(std::sync::atomic::Ordering::Relaxed);
-    h != 0 && unsafe { RemovePropW(HWND(h as _), GO_TIMELINE) }.is_ok_and(|x| !x.is_invalid())
+    if h == 0 { 0 } else { unsafe { RemovePropW(HWND(h as _), GO) }.map_or(0, |x| x.0 as usize) }
 }
 
 /// Only one management window: a second `--ui` brings the first to the front instead.
 fn single_instance() -> bool {
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
-    let name = core::wide("Local\\LogonLoom.UI");
+    let name = core::wide(&core::own_name("Local\\LogonLoom.UI"));
     unsafe {
         let Ok(m) = CreateMutexW(None, true, windows::core::PCWSTR(name.as_ptr())) else { return true };
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -93,6 +96,8 @@ pub struct Options {
     pub tab: Option<String>,
     /// Self-test: act out this script with made-up clicks and keys, on the data in this folder only.
     pub play: Option<(String, String)>,
+    /// Takes over from the window of this process, which is closing after an update.
+    pub after: Option<u32>,
     /// Self-pictures are solid (a picture has no desktop behind it) unless asked otherwise.
     pub glass: bool,
 }
@@ -148,6 +153,16 @@ pub fn run(opt: Options) {
     let _ = STARTED.set(std::time::Instant::now());
     if let Some((_, root)) = &opt.play {
         paths::set_root(root.into());
+    }
+    if let Some(pid) = opt.after {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+        unsafe {
+            if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                WaitForSingleObject(h, 15_000);
+                let _ = CloseHandle(h);
+            }
+        }
     }
     if opt.shot.is_none() && opt.play.is_none() && !single_instance() {
         return;
@@ -271,6 +286,7 @@ const I_LOCK: char = '\u{E72E}';
 const I_SHIELD: char = '\u{EA18}';
 const I_UP: char = '\u{E74A}';
 const I_DOWN: char = '\u{E74B}';
+const I_UPDATE: char = '\u{E896}';
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tone { Info, Green, Yellow, Red, Gray }
@@ -1107,8 +1123,14 @@ struct App {
     jobs: Vec<Job>,
     /// The selection was moved by the keyboard: bring it into view.
     scroll_sel: bool,
-    /// The running tray is another build (the exe was updated under it).
-    tray_old: bool,
+    /// The exe was updated under the running tray or this window: one restart finishes it.
+    outdated: bool,
+    upd: update::Status,
+    upd_open: bool,
+    /// The update being downloaded or installed.
+    upd_run: Option<std::sync::Arc<update::Progress>>,
+    upd_err: Option<String>,
+    upd_checking: bool,
     /// Lower-case text to search in, one per scan entry.
     hay: Vec<String>,
     /// Column of the inventory to sort by, and whether ascending.
@@ -1176,7 +1198,12 @@ impl App {
             shot: shot.map(|dir| Shot { dir, idx: 0, frames: 0, waiting: false }),
             jobs: vec![],
             scroll_sel: false,
-            tray_old: false,
+            outdated: false,
+            upd: Default::default(),
+            upd_open: opt.tab.as_deref() == Some("update"),
+            upd_run: None,
+            upd_err: None,
+            upd_checking: false,
             hay: vec![],
             sort: None,
             pending: HashMap::new(),
@@ -1197,6 +1224,12 @@ impl App {
             a.set_scan(c.scan, c.task_installed, c.task_problem);
         }
         a.reload();
+        if a.acts() && !a.upd.updated_from.is_empty() && core::build_id() == core::disk_build_id() {
+            if a.upd.updated_from != crate::VERSION {
+                a.toast(ctx, tf!("LogonLoom 已更新到 {}。", "LogonLoom was updated to {}.", crate::VERSION), Tone::Green, None);
+            }
+            let _ = update::Status::change(|s| s.updated_from.clear());
+        }
         a.start_scan(ctx, false);
         a
     }
@@ -1204,7 +1237,8 @@ impl App {
     /// Everything that is read from LogonLoom's own files.
     fn reload(&mut self) {
         self.managed = ManagedConfig::load();
-        self.tray_old = crate::tray::find_tray().is_some_and(|(_, same)| !same);
+        self.outdated = self.acts() && outdated();
+        self.upd = update::Status::load();
         self.runs = orchestrate::recent_runs(30);
         self.history = changes::history();
     }
@@ -1470,17 +1504,158 @@ impl App {
         true
     }
 
+    /// Pictures and played scripts only look; a test copy may do everything.
+    fn acts(&self) -> bool {
+        (self.shot.is_none() && self.play.is_none()) || core::test_dir().is_some()
+    }
+
     /// A tray of another build does not share all locks and fields with this window: nothing is changed
     /// or launched next to it.
     fn old_tray(&mut self, ctx: &egui::Context) -> bool {
         if self.play.is_some() {
             return false;
         }
-        self.tray_old = crate::tray::find_tray().is_some_and(|(_, same)| !same);
-        if self.tray_old {
-            self.toast(ctx, t("请先重启后台程序以完成更新。", "Restart the background app to finish updating."), Tone::Yellow, None);
+        self.outdated = outdated();
+        let other = crate::tray::find_tray().is_some_and(|(_, same)| !same);
+        if other {
+            self.outdated = true;
+            self.toast(ctx, t("请先重启 LogonLoom 以完成更新。", "Restart LogonLoom to finish updating."), Tone::Yellow, None);
         }
-        self.tray_old
+        other
+    }
+
+    /// Have the tray, and then this window, run the build on disk.
+    fn restart(&mut self, ctx: &egui::Context) {
+        self.work(ctx, t("正在重启 LogonLoom…", "Restarting LogonLoom…").into(), false, crate::tray::restart_tray, |a, ctx, r| {
+            a.upd_run = None;
+            a.outdated = outdated();
+            if let Err(e) = r {
+                a.upd_open = false;
+                return a.after_change(ctx, e, Tone::Red, None);
+            }
+            if core::build_id() == core::disk_build_id() {
+                return a.after_change(ctx, t("更新已完成。", "Update complete.").into(), Tone::Green, None);
+            }
+            use std::os::windows::process::CommandExt;
+            let tab = match a.tab {
+                Tab::Inventory => "inventory",
+                Tab::Managed => "managed",
+                Tab::Timeline => "timeline",
+                Tab::History => "history",
+                Tab::Settings => "settings",
+            };
+            match std::process::Command::new(paths::exe()).args(["--ui", &format!("--after={}", std::process::id()), &format!("--tab={tab}")]).creation_flags(0x0800_0000).spawn() {
+                Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Err(e) => a.after_change(ctx, e.to_string(), Tone::Red, None),
+            }
+        });
+    }
+
+    fn check_update(&mut self, ctx: &egui::Context) {
+        if self.upd_checking || !self.acts() {
+            return;
+        }
+        self.upd_checking = true;
+        self.upd_err = None;
+        self.work(ctx, t("正在检查更新…", "Checking for updates…").into(), false, update::check, |a, _, r| {
+            a.upd_checking = false;
+            match r {
+                Ok(s) => {
+                    a.upd_open = s.available().is_some();
+                    a.upd = s;
+                }
+                Err(e) => a.upd_err = Some(e),
+            }
+        });
+    }
+
+    fn start_update(&mut self, ctx: &egui::Context) {
+        let Some(r) = self.upd.available().cloned() else { return };
+        if self.upd_run.is_some() || self.busy() || !self.acts() {
+            return;
+        }
+        self.upd_err = None;
+        let p = std::sync::Arc::new(update::Progress::default());
+        self.upd_run = Some(p.clone());
+        self.work(ctx, t("正在更新 LogonLoom…", "Updating LogonLoom…").into(), false, move || update::install(&r, &p), |a, ctx, r| match r {
+            Ok(()) => a.restart(ctx),
+            Err(e) => {
+                a.upd_run = None;
+                a.upd_err = (e != update::CANCELLED).then_some(e);
+            }
+        });
+    }
+
+    fn update_window(&mut self, ctx: &egui::Context) {
+        use std::sync::atomic::Ordering;
+        // One dialog at a time: what is being edited comes first.
+        if !self.upd_open || self.editor.is_some() || self.take.is_some() || self.confirm.is_some() {
+            return;
+        }
+        let Some(r) = self.upd.available().cloned() else {
+            self.upd_open = false;
+            return;
+        };
+        let (mut go, mut later, mut skip) = (false, false, false);
+        let run = self.upd_run.clone();
+        let resp = dialog("update", ctx, 460.0, |ui| {
+            ui.label(sbt(t("LogonLoom 有可用更新", "An update is available for LogonLoom"), 17.0, TEXT()));
+            ui.add_space(4.0);
+            ui.label(txt(tf!("版本 {}（当前为 {}） · {}", "Version {} (you have {}) · {}", r.version, crate::VERSION, fmt_mb(r.size)), 12.0, TEXT3()));
+            let notes = update::notes_for(&r.notes, core::english());
+            if !notes.is_empty() {
+                ui.add_space(14.0);
+                egui::ScrollArea::vertical().auto_shrink([false, true]).max_height((ctx.content_rect().height() - 300.0).clamp(80.0, 260.0)).show(ui, |ui| {
+                    ui.set_width(ui.available_width() - 14.0);
+                    release_notes(ui, &notes);
+                });
+            }
+            ui.add_space(16.0);
+            if let Some(p) = &run {
+                let done = p.done.load(Ordering::Relaxed);
+                let installing = p.installing.load(Ordering::Relaxed) || done >= r.size;
+                ui.label(txt(if installing { t("正在安装并重启 LogonLoom…", "Installing and restarting LogonLoom…").into() } else { tf!("正在下载 {} / {}", "Downloading {} of {}", fmt_mb(done), fmt_mb(r.size)) }, 12.0, TEXT2()));
+                ui.add_space(6.0);
+                let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
+                let part = ui.ctx().animate_value_with_time(Id::new("update-part"), (done as f32 / r.size.max(1) as f32).min(1.0), 0.15);
+                ui.painter().rect_filled(bar, 2, BORDER());
+                ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * part, 4.0)), 2, ACCENT());
+                ui.add_space(16.0);
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_enabled_ui(!installing, |ui| {
+                        if button(ui, t("取消", "Cancel")).clicked() {
+                            p.cancel.store(true, Ordering::Relaxed);
+                        }
+                    });
+                });
+                return;
+            }
+            ui.label(txt(if let Some(e) = &self.upd_err { e.as_str() } else { t("LogonLoom 将自动重启。正在运行的应用不受影响。", "LogonLoom restarts by itself. Running apps aren't affected.") }, 12.0, if self.upd_err.is_some() { DANGER() } else { TEXT3() }));
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                if self.upd.skipped != r.version && ui.add(egui::Button::new(txt(t("跳过此版本", "Skip this version"), 13.0, TEXT2())).frame_when_inactive(false)).clicked() {
+                    skip = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    go = primary_button(ui, if self.upd_err.is_some() { t("重试", "Try again") } else { t("立即更新", "Update now") }).clicked();
+                    later = button(ui, t("以后再说", "Later")).clicked();
+                });
+            });
+        });
+        if go {
+            self.start_update(ctx);
+        } else if skip {
+            self.upd_open = false;
+            let v = r.version.clone();
+            match update::Status::change(|s| s.skipped = v) {
+                Ok(s) => self.upd = s,
+                Err(e) => self.toast(ctx, e, Tone::Red, None),
+            }
+        } else if run.is_none() && (later || resp.should_close()) {
+            self.upd_open = false;
+            self.upd_err = None;
+        }
     }
 
     fn finish_jobs(&mut self, ctx: &egui::Context) {
@@ -1641,10 +1816,14 @@ impl eframe::App for App {
         // Back in the window: whatever the tray or another program did meanwhile should be there.
         let focused = ctx.input(|i| i.focused);
         if focused && !self.focused && self.shot.is_none() {
-            if asked_for_timeline() {
-                self.tab = Tab::Timeline;
-                self.run_sel = None;
-                self.tl_sel = None;
+            match asked_for() {
+                GO_TIMELINE => {
+                    self.tab = Tab::Timeline;
+                    self.run_sel = None;
+                    self.tl_sel = None;
+                }
+                GO_UPDATE => self.upd_open = true,
+                _ => {}
             }
             self.reload();
             self.live_for = None;
@@ -1717,6 +1896,7 @@ impl eframe::App for App {
         self.editor_window(&ctx);
         self.take_window(&ctx);
         self.confirm_window(&ctx);
+        self.update_window(&ctx);
         self.toasts_ui(&ctx);
         self.shot_step(&ctx);
     }
@@ -1877,6 +2057,23 @@ impl App {
                     ui.painter().text(r.left_top() + vec2(40.0, 32.0), Align2::LEFT_CENTER, what, FontId::new(11.0, FontFamily::Proportional), if *tone == Tone::Red { DANGER() } else { TEXT3() });
                     to_logon = resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
                 }
+                if let Some(v) = self.upd.offered().map(|r| r.version.clone()) {
+                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
+                    let p = ui.painter();
+                    p.rect_filled(r, 8, SELECTED());
+                    if resp.hovered() {
+                        p.rect_filled(r, 8, HOVER());
+                    }
+                    if resp.has_focus() {
+                        p.rect_stroke(r, 8, Stroke::new(1.5, ACCENT()), StrokeKind::Inside);
+                    }
+                    p.text(r.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, I_UPDATE, FontId::new(15.0, icons()), ACCENT());
+                    p.text(r.left_top() + vec2(40.0, 16.0), Align2::LEFT_CENTER, t("有可用更新", "Update available"), FontId::new(12.0, semibold()), TEXT());
+                    p.text(r.left_top() + vec2(40.0, 33.0), Align2::LEFT_CENTER, format!("LogonLoom {v}"), FontId::new(11.0, FontFamily::Proportional), TEXT3());
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.upd_open = true;
+                    }
+                }
             });
         });
         if to_logon {
@@ -1891,14 +2088,14 @@ impl App {
     }
 
     fn banner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if self.tray_old && self.shot.is_none() && self.play.is_none() {
+        if self.outdated && self.upd_run.is_none() {
             let mut go = false;
             let (bg, border, fg) = Tone::Yellow.colors();
             Frame::new().fill(bg).stroke(Stroke::new(1.0, border)).corner_radius(8).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(ico(I_WARN, 14.0, WARNING()));
-                    ui.label(txt(t("重启后台程序以完成更新。正在运行的应用不受影响。", "Restart the background app to finish updating. Running apps aren't affected."), 13.0, fg));
+                    ui.label(txt(t("重启 LogonLoom 以完成更新。正在运行的应用不受影响。", "Restart LogonLoom to finish updating. Running apps aren't affected."), 13.0, fg));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         go = ui.button(t("立即重启", "Restart now")).clicked();
                     });
@@ -1906,10 +2103,7 @@ impl App {
             });
             ui.add_space(14.0);
             if go && self.jobs.is_empty() {
-                self.work(ctx, t("正在重启后台程序…", "Restarting the background app…").into(), false, crate::tray::restart_tray, |a, ctx, r| match r {
-                    Ok(()) => a.after_change(ctx, t("更新已完成。", "Update complete.").into(), Tone::Green, None),
-                    Err(e) => a.after_change(ctx, e, Tone::Red, None),
-                });
+                self.restart(ctx);
             }
         }
         // Screenshots are often taken from a development build, where "points elsewhere" is expected.
@@ -2024,7 +2218,7 @@ impl App {
             self.verified = true;
         }
         if verify || rescan {
-            self.start_scan(ctx, verify);
+            self.refresh_all(ctx, verify);
         }
         let Some(scan) = self.scan.as_ref() else {
             ui.add_space(60.0);
@@ -3980,6 +4174,34 @@ fn setting_row(ui: &mut egui::Ui, title: &str, desc: &str, right: impl FnOnce(&m
     });
 }
 
+/// Is the build on disk newer than the running tray or this window?
+fn outdated() -> bool {
+    core::build_id() != core::disk_build_id() || crate::tray::is_outdated()
+}
+
+fn fmt_mb(b: u64) -> String {
+    format!("{:.1} MB", b as f64 / 1_048_576.0)
+}
+
+/// The little Markdown that release notes use: headings and lists.
+fn release_notes(ui: &mut egui::Ui, notes: &str) {
+    ui.spacing_mut().item_spacing.y = 5.0;
+    for l in notes.lines().map(|l| l.trim().replace("**", "").replace('`', "")).filter(|l| !l.is_empty()) {
+        if l.starts_with('#') {
+            ui.add_space(4.0);
+            ui.label(sbt(l.trim_start_matches('#').trim(), 13.0, TEXT()));
+        } else if let Some(x) = l.strip_prefix("- ").or(l.strip_prefix("* ")) {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(txt("•", 13.0, TEXT3()));
+                ui.add(egui::Label::new(txt(x, 13.0, TEXT2())).wrap());
+            });
+        } else {
+            ui.add(egui::Label::new(txt(&l, 13.0, TEXT2())).wrap());
+        }
+    }
+}
+
 fn divider(ui: &mut egui::Ui) {
     let r = ui.available_rect_before_wrap();
     ui.painter().hline(r.x_range().shrink(16.0), r.top(), Stroke::new(1.0, BORDER()));
@@ -3993,6 +4215,7 @@ impl App {
         let mut lang_changed = false;
         let mut notify_changed = false;
         let mut copied = false;
+        let (mut upd_toggle, mut look) = (false, false);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.set_max_width(ui.available_width().min(720.0));
             section_title(ui, t("启动", "Startup"), "");
@@ -4043,6 +4266,33 @@ impl App {
                 });
             });
             ui.add_space(18.0);
+            section_title(ui, t("更新", "Updates"), "");
+            card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let new = self.upd.available().map(|r| r.version.clone());
+                let when = self.upd.checked.map(|c| if c.date_naive() == chrono::Local::now().date_naive() { tf!("上次检查：今天 {}", "Last checked: today {}", c.format("%H:%M")) } else { tf!("上次检查：{}", "Last checked: {}", c.format("%Y-%m-%d %H:%M")) });
+                let (head, desc) = match (&new, when) {
+                    _ if self.upd_checking => (t("正在检查更新…", "Checking for updates…").to_string(), String::new()),
+                    (None, _) if self.upd_err.is_some() => (t("无法检查更新", "Couldn't check for updates").to_string(), self.upd_err.clone().unwrap()),
+                    (Some(v), _) => (tf!("LogonLoom {} 可用", "LogonLoom {} is available", v), tf!("当前版本为 {}", "You have version {}", crate::VERSION)),
+                    (None, Some(w)) => (t("LogonLoom 是最新版本", "LogonLoom is up to date").to_string(), w),
+                    (None, None) => (format!("LogonLoom {}", crate::VERSION), t("尚未检查更新", "Updates haven't been checked yet").to_string()),
+                };
+                setting_row(ui, &head, &desc, |ui| {
+                    if new.is_some() {
+                        if primary_button(ui, t("更新…", "Update…")).clicked() {
+                            self.upd_open = true;
+                        }
+                    } else {
+                        ui.add_enabled_ui(!self.upd_checking, |ui| look = button(ui, t("检查更新", "Check for updates")).clicked());
+                    }
+                });
+                divider(ui);
+                setting_row(ui, t("自动检查更新", "Check for updates automatically"), t("每天向 GitHub 查询一次新版本，由你决定何时更新", "Asks GitHub once a day. You decide when to update"), |ui| {
+                    upd_toggle = switch(ui, !self.cfg.no_update_check, true).clicked();
+                });
+            });
+            ui.add_space(18.0);
             section_title(ui, t("语言", "Language"), "");
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -4090,6 +4340,13 @@ impl App {
         });
         if copied {
             self.toast(ctx, t("路径已复制", "Path copied"), Tone::Green, None);
+        }
+        if look {
+            self.check_update(ctx);
+        }
+        if upd_toggle {
+            let off = !self.cfg.no_update_check;
+            self.set_cfg(ctx, |c| c.no_update_check = off);
         }
         if notify_changed || lang_changed {
             let (n, en) = (self.cfg.notify_new_entries, self.cfg.english);
