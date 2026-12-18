@@ -4,3 +4,10 @@ publish/
 *.user
 .vs/
 /target
+
+# Local only: shows or describes this PC
+/docs/screenshots/
+/docs/*.log
+/docs/prompt-*.md
+/docs/DESIGN.md
+/scripts/install-oop.ps1

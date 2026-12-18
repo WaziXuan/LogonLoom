@@ -6,6 +6,7 @@ $src = Join-Path $PSScriptRoot '..\target\release\logonloom.exe'
 $dir = Join-Path $env:LOCALAPPDATA 'Programs\LogonLoom'
 $exe = Join-Path $dir 'logonloom.exe'
 $new = Join-Path $dir 'logonloom.new.exe'
+New-Item -ItemType Directory -Force $dir | Out-Null
 Copy-Item $src $new -Force
 if ((Get-FileHash $src).Hash -ne (Get-FileHash $new).Hash) { throw 'the copy differs from the build' }
 if (Test-Path $exe) {

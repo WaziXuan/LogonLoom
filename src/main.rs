@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! LogonLoom — see docs/DESIGN.md.
+//! LogonLoom
 
 pub mod changes;
 pub mod core;

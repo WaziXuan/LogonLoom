@@ -16,7 +16,8 @@ Windows 自启管理 + 登录启动编排，单个 exe，Rust 编写。
 
 ```powershell
 cargo build --release
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-oop.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\update.ps1
+& "$env:LOCALAPPDATA\Programs\LogonLoom\logonloom.exe" --install-task
 ```
 
 安装位置：`%LOCALAPPDATA%\Programs\LogonLoom\logonloom.exe`；数据：`%LOCALAPPDATA%\LogonLoom`。
@@ -34,9 +35,9 @@ logonloom --install-task | --uninstall-task
 logonloom --selftest [pure|orchestrate|system]
 ```
 
-`--selftest system` 只会写名为 `LogonLoomSelfTest` 的 HKCU Run 测试值，结束后会清理掉。在 Claude 桌面版里要通过真实终端运行，否则注册表写入会被虚拟化。
+`--selftest system` 只会写名为 `LogonLoomSelfTest` 的 HKCU Run 测试值，结束后会清理掉。请在普通终端里运行；由 MSIX 打包的应用启动时，注册表写入会被虚拟化。
 
-设计见 [docs/DESIGN.md](docs/DESIGN.md)，界面与用词规则见 [docs/UI.md](docs/UI.md)，致谢见 [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md)。许可证：MIT。
+界面与用词规则见 [docs/UI.md](docs/UI.md)，致谢见 [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md)。许可证：MIT。
 
 ## 管理员权限
 
