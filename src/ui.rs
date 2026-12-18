@@ -521,6 +521,51 @@ fn status(ui: &mut egui::Ui, text: &str, tone: Tone) -> egui::Response {
     resp
 }
 
+/// Windows' "Animation effects" setting.
+fn motion() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
+    let mut on = windows::core::BOOL(1);
+    unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), Default::default()).is_err() || on.as_bool() }
+}
+
+/// Two edges of something that moves to a new place.
+#[derive(Clone, Copy)]
+struct Glide {
+    from: [f32; 2],
+    to: [f32; 2],
+    start: f64,
+    secs: f32,
+    seen: u64,
+}
+
+/// Where the two edges are now. With `stretch`, the edge in front leaves first and the one behind catches up,
+/// the way the bar in Windows' own navigation moves.
+fn glide(ctx: &egui::Context, id: Id, to: [f32; 2], secs: f32, stretch: bool) -> [f32; 2] {
+    let (now, pass) = (ctx.input(|i| i.time), ctx.cumulative_pass_nr());
+    let at = |g: &Glide| {
+        let k = if g.secs > 0.0 { (((now - g.start) as f32) / g.secs).clamp(0.0, 1.0) } else { 1.0 };
+        let ease = |a: f32, b: f32| 1.0 - (1.0 - ((k - a) / (b - a)).clamp(0.0, 1.0)).powi(3);
+        let (front, back) = if stretch { (ease(0.0, 0.65), ease(0.3, 1.0)) } else { (ease(0.0, 1.0), ease(0.0, 1.0)) };
+        let k2 = if g.to[0] > g.from[0] { [back, front] } else { [front, back] };
+        ([0, 1].map(|i| egui::lerp(g.from[i]..=g.to[i], k2[i])), k < 1.0)
+    };
+    let mut g = match ctx.data(|d| d.get_temp::<Glide>(id)) {
+        // Not on screen a moment ago: it is simply there.
+        Some(g) if pass.saturating_sub(g.seen) <= 4 => g,
+        _ => Glide { from: to, to, start: now, secs: 0.0, seen: pass },
+    };
+    if g.to != to {
+        g = Glide { from: at(&g).0, to, start: now, secs: if motion() { secs } else { 0.0 }, seen: pass };
+    }
+    g.seen = pass;
+    let (v, moving) = at(&g);
+    ctx.data_mut(|d| d.insert_temp(id, g));
+    if moving {
+        ctx.request_repaint();
+    }
+    v
+}
+
 /// One choice out of a few, as one control.
 fn segmented(ui: &mut egui::Ui, items: &[(String, Option<Color32>)], sel: usize) -> Option<usize> {
     let mut hit = None;
@@ -539,17 +584,22 @@ fn segmented(ui: &mut egui::Ui, items: &[(String, Option<Color32>)], sel: usize)
     ui.painter().rect_filled(rect, 8, RAISED());
     let mut x = rect.left() + 2.0;
     let base = ui.id().with(rect.min.x as i32).with(items.len());
+    // The thumb slides to the new choice, under the labels.
+    if let Some(s) = gs.get(sel) {
+        let l = 2.0 + gs[..sel].iter().map(|g| g.1).sum::<f32>();
+        let [a, b] = glide(ui.ctx(), base.with("thumb"), [l, l + s.1], 0.2, false);
+        let r = Rect::from_min_max(egui::pos2(rect.left() + a, rect.top() + 2.0), egui::pos2(rect.left() + b, rect.top() + 26.0));
+        if !pal::is_dark() {
+            ui.painter().add(shadow(1, 3, 30, 0).as_shape(r, 6));
+        }
+        ui.painter().rect_filled(r, 6, pal::c(0xFFFFFF, 0x47474F));
+    }
     for (i, (g, w, dot)) in gs.into_iter().enumerate() {
         let r = Rect::from_min_size(egui::pos2(x, rect.top() + 2.0), vec2(w, 24.0));
         x += w;
         let resp = ui.interact(r, base.with(i), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let p = ui.painter();
-        if i == sel {
-            if !pal::is_dark() {
-                p.add(shadow(1, 3, 30, 0).as_shape(r, 6));
-            }
-            p.rect_filled(r, 6, pal::c(0xFFFFFF, 0x47474F));
-        } else if resp.hovered() {
+        if i != sel && resp.hovered() {
             p.rect_filled(r, 6, BTN_HOVER());
         }
         if resp.has_focus() {
@@ -589,19 +639,23 @@ fn managed_badge(ui: &mut egui::Ui) -> egui::Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+fn paint_box(p: &egui::Painter, b: Rect, on: bool, hovered: bool) {
+    if on {
+        p.rect_filled(b, 4, ACCENT_FILL());
+        p.text(b.center(), Align2::CENTER_CENTER, I_CHECK, FontId::new(9.0, icons()), Color32::WHITE);
+    } else {
+        p.rect_filled(b, 4, FIELD());
+        p.rect_stroke(b, 4, Stroke::new(1.0, if hovered { TEXT3() } else { BORDER_STRONG() }), StrokeKind::Inside);
+    }
+}
+
 /// Independent on/off filter: a check box and its label, all of it clickable.
 fn check(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
     let g = ui.painter().layout_no_wrap(text.to_owned(), FontId::new(12.0, FontFamily::Proportional), TEXT2());
     let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 22.0, 28.0), Sense::click());
     let p = ui.painter();
     let b = Rect::from_center_size(egui::pos2(rect.left() + 8.0, rect.center().y), vec2(14.0, 14.0));
-    if on {
-        p.rect_filled(b, 4, ACCENT_FILL());
-        p.text(b.center(), Align2::CENTER_CENTER, I_CHECK, FontId::new(9.0, icons()), Color32::WHITE);
-    } else {
-        p.rect_filled(b, 4, FIELD());
-        p.rect_stroke(b, 4, Stroke::new(1.0, if resp.hovered() { TEXT3() } else { BORDER_STRONG() }), StrokeKind::Inside);
-    }
+    paint_box(p, b, on, resp.hovered());
     if resp.has_focus() {
         p.rect_stroke(b.expand(2.0), 5, Stroke::new(1.5, ACCENT()), StrokeKind::Inside);
     }
@@ -1608,10 +1662,11 @@ impl eframe::App for App {
 fn nav_item(ui: &mut egui::Ui, icon: char, label: &str, selected: bool, badge: Option<(String, Tone)>) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
     let p = ui.painter();
+    let hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.08);
     if selected {
         p.rect_filled(rect, 6, SELECTED());
-    } else if resp.hovered() {
-        p.rect_filled(rect, 6, HOVER());
+    } else if hover > 0.0 {
+        p.rect_filled(rect, 6, HOVER().gamma_multiply(hover));
     }
     if resp.has_focus() {
         p.rect_stroke(rect, 6, Stroke::new(1.5, ACCENT()), StrokeKind::Inside);
@@ -1685,10 +1740,23 @@ impl App {
                 (Tab::History, I_HISTORY, t("更改历史记录", "Change history"), None),
                 (Tab::Settings, I_SETTINGS, t("设置", "Settings"), task_mark),
             ];
+            let mut bar = None;
             for (n, (tab, icon, label, badge)) in items.into_iter().enumerate() {
-                if nav_item(ui, icon, label, self.tab == tab, badge).on_hover_text(format!("Ctrl+{}", n + 1)).clicked() {
-                    self.tab = tab;
+                let selected = self.tab == tab;
+                let r = nav_item(ui, icon, label, selected, badge).on_hover_text(format!("Ctrl+{}", n + 1));
+                if selected {
+                    bar = Some(r.rect);
                 }
+                if r.clicked() {
+                    self.tab = tab;
+                    ui.ctx().request_repaint();
+                }
+            }
+            // One bar for the whole list: it travels to the page that was chosen.
+            if let Some(r) = bar {
+                let y = r.center().y;
+                let [a, b] = glide(ui.ctx(), Id::new("nav-bar"), [y - 8.0, y + 8.0], 0.32, true);
+                ui.painter().rect_filled(Rect::from_min_max(egui::pos2(r.left(), a), egui::pos2(r.left() + 3.0, b)), 2, ACCENT());
             }
             ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
@@ -2507,24 +2575,72 @@ fn group_picker(ui: &mut egui::Ui, g: &mut Group) {
 /// `others`: (id, name, has no ready check).
 fn dep_picker(ui: &mut egui::Ui, others: &[(String, String, bool)], deps: &mut Vec<String>) {
     let same = |d: &String, o: &(String, String, bool)| d == &o.0 || d.eq_ignore_ascii_case(&o.1);
-    ui.vertical(|ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 16.0;
+    // Names that no longer exist stay visible, so they can be taken out.
+    let gone: Vec<String> = deps.iter().filter(|d| !others.iter().any(|o| same(d, o))).cloned().collect();
+    let missing = |g: &String| tf!("{}（不可用）", "{} (unavailable)", g);
+    let mut names: Vec<String> = others.iter().filter(|o| deps.iter().any(|d| same(d, o))).map(|o| o.1.clone()).collect();
+    names.extend(gone.iter().map(missing));
+    let w = ui.available_width().min(300.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+    let p = ui.painter();
+    p.rect_filled(rect, 6, if resp.hovered() || open { BTN_HOVER() } else { RAISED() });
+    if resp.has_focus() || open {
+        p.rect_stroke(rect, 6, Stroke::new(1.5, ACCENT()), StrokeKind::Inside);
+    }
+    let (text, col) = if names.is_empty() { (t("无", "None").to_string(), TEXT3()) } else { (names.join(t("、", ", ")), TEXT()) };
+    let mut job = egui::text::LayoutJob::simple_singleline(text, FontId::new(13.0, FontFamily::Proportional), col);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(w - 64.0);
+    let g = p.layout_job(job);
+    let cut = g.elided;
+    p.galley(egui::pos2(rect.left() + 10.0, rect.center().y - g.size().y / 2.0), g, col);
+    if names.len() > 1 {
+        p.text(rect.right_center() - vec2(28.0, 0.0), Align2::RIGHT_CENTER, names.len(), FontId::new(12.0, FontFamily::Proportional), TEXT3());
+    }
+    p.text(rect.right_center() - vec2(12.0, 0.0), Align2::RIGHT_CENTER, I_CHEV_D, FontId::new(9.0, icons()), TEXT2());
+    let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if cut && !open {
+        resp = resp.on_hover_text(names.join("\n"));
+    }
+    // Stays open while several are ticked; a click elsewhere or Esc closes it.
+    egui::Popup::menu(&resp).width(w).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.set_min_width(w - 12.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
             for o in others {
                 let has = deps.iter().any(|d| same(d, o));
-                if check(ui, &o.1, has).clicked() {
+                if pick_row(ui, &o.1, has).clicked() {
                     if has { deps.retain(|d| !same(d, o)) } else { deps.push(o.0.clone()) }
                 }
             }
-            // Names that no longer exist stay visible, so they can be taken out.
-            let gone: Vec<String> = deps.iter().filter(|d| !others.iter().any(|o| same(d, o))).cloned().collect();
-            for g in gone {
-                if check(ui, &tf!("{}（不可用）", "{} (unavailable)", g), true).clicked() {
-                    deps.retain(|d| d != &g);
+            for g in &gone {
+                if pick_row(ui, &missing(g), true).clicked() {
+                    deps.retain(|d| d != g);
                 }
             }
         });
     });
+}
+
+/// The same arrow on every drop-down.
+fn combo_arrow(ui: &egui::Ui, rect: Rect, _: &egui::style::WidgetVisuals, _: bool) {
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, I_CHEV_D, FontId::new(9.0, icons()), TEXT2());
+}
+
+/// A line of a list in which several things can be ticked.
+fn pick_row(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
+    let p = ui.painter();
+    if resp.hovered() || resp.has_focus() {
+        p.rect_filled(rect, 5, HOVER());
+    }
+    paint_box(p, Rect::from_center_size(egui::pos2(rect.left() + 16.0, rect.center().y), vec2(14.0, 14.0)), on, resp.hovered());
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), FontId::new(13.0, FontFamily::Proportional), TEXT());
+    job.wrap = egui::text::TextWrapping::truncate_at_width(w - 42.0);
+    let g = p.layout_job(job);
+    p.galley(egui::pos2(rect.left() + 32.0, rect.center().y - g.size().y / 2.0), g, TEXT());
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Says what waiting for a program without a ready check really means.
@@ -2916,7 +3032,7 @@ impl App {
         let resp = dialog("editor", ctx, 620.0, |ui| {
             ui.label(sbt(if ed.is_new { t("添加自定义应用", "Add custom app").to_string() } else { tf!("编辑“{}”", "Edit '{}'", ed.orig.name) }, 17.0, TEXT()));
             ui.add_space(8.0);
-            egui::ScrollArea::vertical().max_height(ctx.content_rect().height() - 220.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(ctx.content_rect().height() - 220.0).show(ui, |ui| {
                 ui.set_width(ui.available_width() - 14.0);
                 const LW: f32 = 104.0;
                 let row = |ui: &mut egui::Ui, label: &str, f: &mut dyn FnMut(&mut egui::Ui)| form_row(ui, LW, label, |ui| f(ui));
@@ -2938,7 +3054,7 @@ impl App {
                         TargetKind::Script => t("脚本 (.ps1、.cmd、.vbs)", "Script (.ps1, .cmd, .vbs)"),
                         TargetKind::Task => t("计划任务（用于需要管理员权限的应用）", "Scheduled task (for apps that need administrator rights)"),
                     };
-                    egui::ComboBox::from_id_salt("kind").width(300.0).selected_text(kind_label(it.target.kind)).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("kind").icon(combo_arrow).width(300.0).selected_text(kind_label(it.target.kind)).show_ui(ui, |ui| {
                         for k in [TargetKind::Exe, TargetKind::Shortcut, TargetKind::Script, TargetKind::Task] {
                             ui.selectable_value(&mut it.target.kind, k, kind_label(k));
                         }
@@ -3291,7 +3407,7 @@ impl App {
         let mut pick: Option<String> = None;
         let label = |r: &RunSummary| format!("{} · {}", r.base_at.map(|b| b.format("%m-%d %H:%M:%S").to_string()).unwrap_or_default(), if r.base_kind == "logon" { t("登录", "Sign-in") } else { t("手动", "Manual") });
         page_header(ui, t("启动时间线", "Timeline"), |ui| {
-            egui::ComboBox::from_id_salt("run").width(210.0).selected_text(label(r)).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("run").icon(combo_arrow).width(210.0).selected_text(label(r)).show_ui(ui, |ui| {
                 for (i, r) in self.runs.iter().enumerate() {
                     let bad = r.last.values().any(|s| s.is_bad());
                     let text = ico_txt(if bad { I_WARN } else { I_CHECK }, &label(r), 13.0, FontFamily::Proportional, if bad { DANGER() } else { TEXT() });
