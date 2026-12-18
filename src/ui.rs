@@ -538,14 +538,79 @@ struct Glide {
     seen: u64,
 }
 
-/// Where the two edges are now. With `stretch`, the edge in front leaves first and the one behind catches up,
-/// the way the bar in Windows' own navigation moves.
+/// A CSS-style cubic-bezier(x1, y1, x2, y2).
+fn bezier(p: [f32; 4], x: f32) -> f32 {
+    let at = |a: f32, b: f32, t: f32| 3.0 * (1.0 - t) * (1.0 - t) * t * a + 3.0 * (1.0 - t) * t * t * b + t * t * t;
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..16 {
+        let t = (lo + hi) / 2.0;
+        if at(p[0], p[2], t) < x { lo = t } else { hi = t }
+    }
+    at(p[1], p[3], (lo + hi) / 2.0)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Sink {
+    x: f32,
+    v: f32,
+    until: f64,
+    last: f64,
+    down: bool,
+    moving: bool,
+}
+
+/// How far something is pushed down, 0 to 1. It springs back when let go, going a little past its place
+/// before it rests, like something afloat. A quick click is held long enough to be seen.
+fn sink(ctx: &egui::Context, resp: &egui::Response, motion: bool) -> f32 {
+    let (id, now) = (resp.id.with("sink"), ctx.input(|i| i.time));
+    let mut s = ctx.data(|d| d.get_temp::<Sink>(id)).unwrap_or_default();
+    let down = resp.is_pointer_button_down_on();
+    if !motion || (!down && s.x == 0.0 && s.v == 0.0 && now >= s.until) {
+        return 0.0;
+    }
+    if down && !s.down {
+        s.until = now + 0.09;
+    }
+    s.down = down;
+    let held = down || now < s.until;
+    // Stiffness and damping: quick and firm going down, loose coming up.
+    let (to, k, c) = if held { (1.0, 1600.0, 75.0) } else { (0.0, 700.0, 26.0) };
+    if !s.moving {
+        // At rest no time passes.
+        s.last = now;
+    }
+    let mut dt = ((now - s.last) as f32).clamp(0.0, 0.05);
+    while dt > 0.0 {
+        let h = dt.min(0.002);
+        s.v += ((to - s.x) * k - s.v * c) * h;
+        s.x += s.v * h;
+        dt -= h;
+    }
+    s.last = now;
+    let still = (s.x - to).abs() < 0.004 && s.v.abs() < 0.05;
+    if still {
+        (s.x, s.v) = (to, 0.0);
+    }
+    s.moving = !still;
+    if !still || (held && !down) {
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| d.insert_temp(id, s));
+    s.x
+}
+
+/// Where the two edges are now. With `stretch` it moves like the bar in Windows' own navigation (the curves are
+/// WinUI's): a third of the time for the edge in front, which starts slowly, then the one behind catches up.
 fn glide(ctx: &egui::Context, id: Id, to: [f32; 2], secs: f32, stretch: bool) -> [f32; 2] {
     let (now, pass) = (ctx.input(|i| i.time), ctx.cumulative_pass_nr());
     let at = |g: &Glide| {
         let k = if g.secs > 0.0 { (((now - g.start) as f32) / g.secs).clamp(0.0, 1.0) } else { 1.0 };
         let ease = |a: f32, b: f32| 1.0 - (1.0 - ((k - a) / (b - a)).clamp(0.0, 1.0)).powi(3);
-        let (front, back) = if stretch { (ease(0.0, 0.65), ease(0.3, 1.0)) } else { (ease(0.0, 1.0), ease(0.0, 1.0)) };
+        let (front, back) = if stretch {
+            (bezier([0.9, 0.1, 1.0, 0.2], (k * 3.0).min(1.0)), bezier([0.1, 0.9, 0.2, 1.0], ((k * 3.0 - 1.0) / 2.0).max(0.0)))
+        } else {
+            (ease(0.0, 1.0), ease(0.0, 1.0))
+        };
         let k2 = if g.to[0] > g.from[0] { [back, front] } else { [front, back] };
         ([0, 1].map(|i| egui::lerp(g.from[i]..=g.to[i], k2[i])), k < 1.0)
     };
@@ -1659,8 +1724,23 @@ impl eframe::App for App {
 
 // ================================================================ shell: sidebar, banner, toasts
 
-fn nav_item(ui: &mut egui::Ui, icon: char, label: &str, selected: bool, badge: Option<(String, Tone)>) -> egui::Response {
+/// Also says how far it is pushed down.
+fn nav_item(ui: &mut egui::Ui, icon: char, label: &str, selected: bool, badge: Option<(String, Tone)>, motion: bool) -> (egui::Response, f32) {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+    let down = sink(ui.ctx(), &resp, motion);
+    let s = 1.0 - 0.045 * down;
+    let sunk = egui::emath::TSTransform::new(rect.center().to_vec2() * (1.0 - s) + vec2(0.0, down), s);
+    let next = || ui.ctx().graphics_mut(|g| g.entry(ui.layer_id()).next_idx());
+    let from = next();
+    nav_paint(ui, rect, &resp, icon, label, selected, badge);
+    let to = next();
+    if down != 0.0 {
+        ui.ctx().graphics_mut(|g| g.entry(ui.layer_id()).transform_range(from, to, sunk));
+    }
+    (resp.on_hover_cursor(egui::CursorIcon::PointingHand), down)
+}
+
+fn nav_paint(ui: &egui::Ui, rect: Rect, resp: &egui::Response, icon: char, label: &str, selected: bool, badge: Option<(String, Tone)>) {
     let p = ui.painter();
     let hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.08);
     if selected {
@@ -1687,7 +1767,6 @@ fn nav_item(ui: &mut egui::Ui, icon: char, label: &str, selected: bool, badge: O
             p.text(rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, b, FontId::new(12.0, semibold()), col);
         }
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 impl App {
@@ -1740,10 +1819,14 @@ impl App {
                 (Tab::History, I_HISTORY, t("更改历史记录", "Change history"), None),
                 (Tab::Settings, I_SETTINGS, t("设置", "Settings"), task_mark),
             ];
-            let mut bar = None;
+            let (mut bar, mut pushed, motion) = (None, 0.0f32, motion());
             for (n, (tab, icon, label, badge)) in items.into_iter().enumerate() {
                 let selected = self.tab == tab;
-                let r = nav_item(ui, icon, label, selected, badge).on_hover_text(format!("Ctrl+{}", n + 1));
+                let (r, down) = nav_item(ui, icon, label, selected, badge, motion);
+                let r = r.on_hover_text(format!("Ctrl+{}", n + 1));
+                if down.abs() > pushed.abs() {
+                    pushed = down;
+                }
                 if selected {
                     bar = Some(r.rect);
                 }
@@ -1752,11 +1835,12 @@ impl App {
                     ui.ctx().request_repaint();
                 }
             }
-            // One bar for the whole list: it travels to the page that was chosen.
+            // One bar for the whole list: it shrinks with the item being pushed, and once let go travels to the page chosen.
             if let Some(r) = bar {
                 let y = r.center().y;
-                let [a, b] = glide(ui.ctx(), Id::new("nav-bar"), [y - 8.0, y + 8.0], 0.32, true);
-                ui.painter().rect_filled(Rect::from_min_max(egui::pos2(r.left(), a), egui::pos2(r.left() + 3.0, b)), 2, ACCENT());
+                let [a, b] = glide(ui.ctx(), Id::new("nav-bar"), [y - 8.0, y + 8.0], 0.5, true);
+                let (a, b, x) = (a + 3.5 * pushed, b - 3.5 * pushed, r.left() + 1.5 * pushed);
+                ui.painter().rect_filled(Rect::from_min_max(egui::pos2(x, a), egui::pos2(x + 3.0, b)), 2, ACCENT());
             }
             ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
