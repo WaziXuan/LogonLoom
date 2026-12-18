@@ -1,10 +1,11 @@
 //! Updates from GitHub Releases: look, download, verify, swap the file. Restarting is up to the window.
-//! Nothing is sent but the request itself, and nothing is downloaded before the user says so.
+//! Nothing is sent but the request itself, and nothing is downloaded before the user says so, once or for good
+//! (`auto_update` in the settings).
 
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,10 @@ pub struct Status {
     pub skipped: String,
     /// Set by an update, so the first window after it can say so.
     pub updated_from: String,
+    /// The version an automatic update brought, so the tray can say so once.
+    pub quiet: String,
+    /// A version that was installed by itself and did not start: not tried again without the user.
+    pub failed: String,
 }
 
 fn file() -> std::path::PathBuf {
@@ -62,6 +67,10 @@ impl Status {
     /// Worth pointing out by itself, that is, not skipped.
     pub fn offered(&self) -> Option<&Release> {
         self.available().filter(|r| r.version != self.skipped)
+    }
+    /// May be installed without asking (when that is turned on).
+    pub fn automatic(&self) -> Option<&Release> {
+        self.offered().filter(|r| r.version != self.failed)
     }
 }
 
@@ -229,8 +238,8 @@ fn says_version(exe: &Path) -> Option<String> {
     None
 }
 
-/// Swap the exe in one step. A running one simply goes on from the file it was moved to.
-fn swap(exe: &Path, data: &[u8], version: &str) -> Result<(), String> {
+/// Swap the exe in one step. A running one simply goes on from the file it was moved to, which is returned.
+fn swap(exe: &Path, data: &[u8], version: &str) -> Result<PathBuf, String> {
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{ReplaceFileW, REPLACE_FILE_FLAGS};
     let (new, old) = (exe.with_file_name("logonloom.new.exe"), exe.with_file_name(format!("logonloom.old-{}.exe", Local::now().format("%Y%m%d%H%M%S"))));
@@ -245,34 +254,100 @@ fn swap(exe: &Path, data: &[u8], version: &str) -> Result<(), String> {
             return Err(t("新版本无法在此电脑上运行，未作任何更改。", "The new version can't run on this PC. Nothing was changed.").to_string());
         }
         let (a, b, c) = (core::wide(&exe.to_string_lossy()), core::wide(&new.to_string_lossy()), core::wide(&old.to_string_lossy()));
-        unsafe { ReplaceFileW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr()), PCWSTR(c.as_ptr()), REPLACE_FILE_FLAGS(0), None, None) }.map_err(|e| cannot(&e))
+        // A virus scanner or a backup may be reading the file just now: that passes.
+        let busy = windows::Win32::Foundation::ERROR_SHARING_VIOLATION.to_hresult();
+        for n in 0.. {
+            match unsafe { ReplaceFileW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr()), PCWSTR(c.as_ptr()), REPLACE_FILE_FLAGS(0), None, None) } {
+                Err(e) if e.code() == busy && n < 40 => std::thread::sleep(Duration::from_millis(250)),
+                r => return r.map_err(|e| cannot(&e)),
+            }
+        }
+        unreachable!()
     })();
     if r.is_err() {
         let _ = std::fs::remove_file(&new);
     }
-    r
+    r.map(|_| old)
 }
 
 /// Download, verify, replace. The old version keeps running until it is restarted.
 pub fn install(r: &Release, p: &Progress) -> Result<(), String> {
-    install_to(&paths::exe(), r, p)?;
+    let _ = install_to(&paths::exe(), r, p)?;
     core::log(format!("update: {} -> {}", crate::VERSION, r.version));
     let _ = Status::change(|s| s.updated_from = crate::VERSION.into());
     Ok(())
 }
 
-pub fn install_to(exe: &Path, r: &Release, p: &Progress) -> Result<(), String> {
+/// Where the version before it is now; `None` when the new one was already in place.
+pub fn install_to(exe: &Path, r: &Release, p: &Progress) -> Result<Option<PathBuf>, String> {
     let _one = NamedLock::acquire("Install", Duration::from_millis(0))?;
     // Already swapped (by another way): only the restart is left.
     if says_version(exe).as_deref() == Some(&r.version) {
-        return Ok(());
+        return Ok(None);
     }
     let data = download(r, p)?;
     if sha256(&data)? != r.sha256 {
         return Err(t("下载的文件未通过校验，未作任何更改。请重试。", "The downloaded file didn't pass verification. Nothing was changed. Try again.").into());
     }
     p.installing.store(true, Ordering::Relaxed);
-    swap(exe, &data, &r.version)
+    swap(exe, &data, &r.version).map(Some)
+}
+
+/// A version put in place without asking: the tray hands over to it, or goes back to `old`.
+pub struct Swapped {
+    pub version: String,
+    pub old: Option<PathBuf>,
+}
+
+/// Ask again first (a release may have been withdrawn since), then install. `None`: nothing to install any more.
+fn install_unasked() -> Result<Option<Swapped>, String> {
+    let s = check()?;
+    let Some(r) = s.automatic() else { return Ok(None) };
+    let old = install_to(&paths::exe(), r, &Progress::default())?;
+    core::log(format!("update: {} -> {} (automatic)", crate::VERSION, r.version));
+    let v = r.version.clone();
+    let _ = Status::change(|s| {
+        s.updated_from = crate::VERSION.into();
+        s.quiet = v;
+    });
+    Ok(Some(Swapped { version: r.version.clone(), old }))
+}
+
+/// The new version did not start: the one before it takes its place again.
+pub fn roll_back(u: &Swapped) -> Result<(), String> {
+    let old = u.old.as_ref().ok_or("no earlier version to go back to")?;
+    let r = put_back(&paths::exe(), old);
+    let v = u.version.clone();
+    let _ = Status::change(|s| {
+        s.failed = v;
+        s.quiet.clear();
+        s.updated_from.clear();
+    });
+    r
+}
+
+fn put_back(exe: &Path, old: &Path) -> Result<(), String> {
+    // Named like the other leftovers, so `clean_up` removes it.
+    let bad = exe.with_file_name(format!("logonloom.old-failed-{}.exe", Local::now().format("%Y%m%d%H%M%S")));
+    std::fs::rename(exe, &bad).map_err(|e| e.to_string())?;
+    std::fs::rename(old, exe).map_err(|e| {
+        // A version that cannot start is still better than no file for the logon task.
+        let _ = std::fs::rename(&bad, exe);
+        e.to_string()
+    })
+}
+
+/// The version an automatic update just brought, the first time it is asked for.
+pub fn take_quiet() -> Option<String> {
+    let v = Status::load().quiet;
+    if v.is_empty() {
+        return None;
+    }
+    let _ = Status::change(|s| {
+        s.quiet.clear();
+        s.updated_from.clear();
+    });
+    (v == crate::VERSION).then_some(v)
 }
 
 /// Versions an update moved aside; one that still runs cannot be deleted and waits for the next time.
@@ -286,26 +361,53 @@ pub fn clean_up() {
     }
 }
 
-/// In the tray: look once a day, and mention a new version once.
-pub fn watch(tell: impl Fn(&Release)) {
-    std::thread::sleep(Duration::from_secs(if core::test_dir().is_some() { 2 } else { 60 }));
-    let mut retry: Option<std::time::Instant> = None;
+/// In the tray: look once a day. A new version is mentioned once, or, if the user wants that, installed as soon as
+/// `idle` says nothing of LogonLoom is in use; `restart` then hands over to it.
+pub fn watch(tell: impl Fn(&Release), idle: impl Fn() -> bool, restart: impl FnOnce(Swapped)) {
+    const AGAIN: Duration = Duration::from_secs(6 * 3600);
+    let test = core::test_dir().is_some();
+    let pause = |s: u64| std::thread::sleep(Duration::from_secs(if test { 2 } else { s }));
+    pause(60);
+    let waited = |since: Option<Instant>| since.is_none_or(|t| t.elapsed() > AGAIN);
+    let (mut unanswered, mut failed, mut failures) = (None, None, 0);
     loop {
-        let due = Status::load().checked.is_none_or(|c| !(0..24 * 3600).contains(&(Local::now() - c).num_seconds()));
-        if !core::AppConfig::load().no_update_check && due && retry.is_none_or(|r| r.elapsed() > Duration::from_secs(6 * 3600)) {
-            retry = None;
-            match check() {
-                Ok(s) => {
-                    if let Some(r) = s.offered().filter(|r| r.version != s.notified) {
-                        tell(r);
-                        let v = r.version.clone();
-                        let _ = Status::change(|s| s.notified = v);
+        let cfg = core::AppConfig::load();
+        core::set_english(cfg.english);
+        let mut waiting = false;
+        if !cfg.no_update_check {
+            let due = Status::load().checked.is_none_or(|c| !(0..24 * 3600).contains(&(Local::now() - c).num_seconds()));
+            if due && waited(unanswered) {
+                unanswered = check().is_err().then(Instant::now);
+            }
+            let s = Status::load();
+            // Three failures in a row: let the user know there is something to do by hand.
+            let auto = cfg.auto_update && failures < 3 && s.automatic().is_some();
+            if auto && waited(failed) {
+                waiting = true;
+                if idle() {
+                    match install_unasked() {
+                        Ok(Some(u)) => {
+                            // The window may have been opened meanwhile; it can restart both itself.
+                            while !idle() {
+                                pause(5);
+                            }
+                            return restart(u);
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            core::log(format!("update: automatic: {e}"));
+                            failures += 1;
+                            failed = Some(Instant::now());
+                        }
                     }
                 }
-                Err(_) => retry = Some(std::time::Instant::now()),
+            } else if !auto && let Some(r) = s.offered().filter(|r| r.version != s.notified) {
+                tell(r);
+                let v = r.version.clone();
+                let _ = Status::change(|s| s.notified = v);
             }
         }
-        std::thread::sleep(Duration::from_secs(30 * 60));
+        pause(if waiting { 60 } else { 5 * 60 });
     }
 }
 
@@ -332,6 +434,33 @@ mod tests {
         assert!(read_release(&j("https://example.com/logonloom.exe", &good), FILES).unwrap().is_none());
         assert!(read_release(&j(&ours, ""), FILES).unwrap().is_none());
         assert!(read_release("{}", FILES).is_err());
+    }
+
+    #[test]
+    fn automatic_leaves_out_skipped_and_failed() {
+        let mut s = Status { latest: Some(Release { version: "99.0.0".into(), ..Default::default() }), ..Default::default() };
+        assert!(s.automatic().is_some());
+        s.failed = "99.0.0".into();
+        assert!(s.automatic().is_none() && s.offered().is_some());
+        s.failed.clear();
+        s.skipped = "99.0.0".into();
+        assert!(s.automatic().is_none());
+        // Settings written before this existed leave it off.
+        assert!(!serde_json::from_str::<core::AppConfig>("{}").unwrap().auto_update);
+    }
+
+    #[test]
+    fn going_back_restores_the_old_file() {
+        let d = std::env::temp_dir().join(format!("LogonLoom-back-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (exe, old) = (d.join("logonloom.exe"), d.join("logonloom.old-1.exe"));
+        std::fs::write(&exe, "new").unwrap();
+        assert!(put_back(&exe, &old).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        std::fs::write(&old, "old").unwrap();
+        put_back(&exe, &old).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

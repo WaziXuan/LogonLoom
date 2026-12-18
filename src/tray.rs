@@ -67,8 +67,13 @@ fn tray_window() -> Option<(HWND, String)> {
 }
 
 fn tray_lock_held() -> bool {
+    lock_held("Tray")
+}
+
+/// Does a LogonLoom process of this session hold this lock for as long as it lives?
+fn lock_held(name: &str) -> bool {
     use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
-    let name = core::wide(&core::own_name("Local\\LogonLoom.Tray"));
+    let name = core::wide(&core::own_name(&format!("Local\\LogonLoom.{name}")));
     match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name.as_ptr())) } {
         Ok(h) => {
             let _ = unsafe { windows::Win32::Foundation::CloseHandle(h) };
@@ -103,6 +108,56 @@ pub fn restart_tray() -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(200));
     }
     Err(t("无法重启后台程序。请从“开始”菜单打开 LogonLoom。", "Couldn't restart the background app. Open LogonLoom from the Start menu.").into())
+}
+
+/// Set when this tray leaves for a version that was installed without asking.
+static HAND_OFF: Mutex<Option<crate::update::Swapped>> = Mutex::new(None);
+
+/// No window is open and no program is being started: a restart goes unnoticed.
+fn idle() -> bool {
+    !lock_held("UI") && !running() && core::NamedLock::acquire("AutostartRun", Duration::from_millis(0)).is_ok()
+}
+
+/// The last thing this tray does: start the new version and see it stand, or go back to the old one.
+fn hand_off(u: crate::update::Swapped) {
+    if start_tray() {
+        return core::log(format!("update: {} runs", u.version));
+    }
+    core::log(format!("update: {} did not start; going back to {}", u.version, crate::VERSION));
+    match crate::update::roll_back(&u) {
+        Ok(()) if start_tray() => {}
+        Ok(()) => core::log("update: the earlier version did not start either"),
+        Err(e) => core::log(format!("update: cannot go back: {e}")),
+    }
+}
+
+/// Start the tray of the build on disk; true once it has been up for a few seconds.
+fn start_tray() -> bool {
+    use std::os::windows::process::CommandExt;
+    let mut c = match std::process::Command::new(paths::exe()).arg("--tray").creation_flags(0x0800_0000).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            core::log(format!("cannot start the tray: {e}"));
+            return false;
+        }
+    };
+    let up = || find_tray().is_some() && !is_outdated();
+    let until = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < until {
+        if up() {
+            std::thread::sleep(Duration::from_secs(3));
+            if up() {
+                return true;
+            }
+        }
+        if !matches!(c.try_wait(), Ok(None)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let _ = c.kill();
+    let _ = c.wait();
+    false
 }
 
 /// Let the tray of this session show the message (a logon run done by a second process has no tray icon).
@@ -177,7 +232,7 @@ fn open_window(go: usize) {
 
 pub fn run(autostart: bool) -> i32 {
     let started = Instant::now();
-    unsafe {
+    let lock = unsafe {
         let name = core::wide(&core::own_name("Local\\LogonLoom.Tray"));
         let m = match CreateMutexW(None, true, PCWSTR(name.as_ptr())) {
             Ok(m) => m,
@@ -201,9 +256,9 @@ pub fn run(autostart: bool) -> i32 {
             }
             return 0;
         }
-        // Keep the mutex handle alive for the process lifetime.
-        let _keep = m; // HANDLE has no Drop: the mutex lives as long as the process.
-    }
+        // HANDLE has no Drop: the mutex lives as long as the process, or until it hands over to a new version.
+        m
+    };
     core::log(format!("tray start (autostart={autostart})"));
     for n in changes::recover_pending(chrono::Duration::minutes(3)) {
         core::log(format!("recovered: {n}"));
@@ -226,9 +281,19 @@ pub fn run(autostart: bool) -> i32 {
     std::thread::spawn(monitor);
     std::thread::spawn(|| {
         crate::update::clean_up();
-        crate::update::watch(|r| {
+        if let Some(v) = crate::update::take_quiet() {
+            notify(&crate::tf!("LogonLoom 已更新到 {}", "LogonLoom was updated to {}", v), t("已自动安装新版本，你的设置保持不变。", "The new version was installed automatically. Your settings are unchanged."));
+            NOTE_GO.store(crate::ui::GO_UPDATE, Ordering::SeqCst);
+        }
+        let tell = |r: &crate::update::Release| {
             notify(&crate::tf!("LogonLoom {} 可用", "LogonLoom {} is available", r.version), t("选择此通知可查看新增内容并更新。", "Select this notification to see what's new and update."));
             NOTE_GO.store(crate::ui::GO_UPDATE, Ordering::SeqCst);
+        };
+        crate::update::watch(tell, idle, |u| {
+            *HAND_OFF.lock().unwrap() = Some(u);
+            unsafe {
+                let _ = PostMessageW(Some(hwnd()), WM_COMMAND, WPARAM(ID_EXIT), LPARAM(0));
+            }
         });
     });
     core::log(format!("tray ready in {} ms", started.elapsed().as_millis()));
@@ -256,6 +321,15 @@ pub fn run(autostart: bool) -> i32 {
         let _ = r.join();
     }
     remove_icon();
+    if let Some(u) = HAND_OFF.lock().unwrap().take() {
+        // The new tray must find neither this window nor this lock.
+        unsafe {
+            let _ = DestroyWindow(hwnd());
+            let _ = windows::Win32::Foundation::CloseHandle(lock);
+        }
+        HWND_RAW.store(0, Ordering::SeqCst);
+        hand_off(u);
+    }
     0
 }
 

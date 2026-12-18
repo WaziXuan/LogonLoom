@@ -4311,7 +4311,7 @@ impl App {
         let mut lang_changed = false;
         let mut notify_changed = false;
         let mut copied = false;
-        let (mut upd_toggle, mut look) = (false, false);
+        let (mut upd_toggle, mut auto_toggle, mut look) = (false, false, false);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.set_max_width(ui.available_width().min(720.0));
             section_title(ui, t("启动", "Startup"), "");
@@ -4384,8 +4384,13 @@ impl App {
                     }
                 });
                 divider(ui);
-                setting_row(ui, t("自动检查更新", "Check for updates automatically"), t("每天向 GitHub 查询一次新版本，由你决定何时更新", "Asks GitHub once a day. You decide when to update"), |ui| {
+                setting_row(ui, t("自动检查更新", "Check for updates automatically"), t("每天向 GitHub 查询一次新版本", "Asks GitHub for a new version once a day"), |ui| {
                     upd_toggle = switch(ui, !self.cfg.no_update_check, true).clicked();
+                });
+                divider(ui);
+                let can = !self.cfg.no_update_check;
+                setting_row(ui, t("自动安装更新", "Install updates automatically"), t("在后台下载并安装新版本，不再询问。LogonLoom 窗口打开或正在启动应用时会等待", "Downloads and installs new versions in the background without asking. Waits while this window is open or apps are starting"), |ui| {
+                    auto_toggle = switch(ui, can && self.cfg.auto_update, can).clicked();
                 });
             });
             ui.add_space(18.0);
@@ -4443,6 +4448,10 @@ impl App {
         if upd_toggle {
             let off = !self.cfg.no_update_check;
             self.set_cfg(ctx, |c| c.no_update_check = off);
+        }
+        if auto_toggle {
+            let on = !self.cfg.auto_update;
+            self.set_cfg(ctx, |c| c.auto_update = on);
         }
         if notify_changed || lang_changed {
             let (n, en) = (self.cfg.notify_new_entries, self.cfg.english);

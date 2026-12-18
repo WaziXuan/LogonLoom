@@ -16,7 +16,7 @@ A startup manager and sign-in orchestrator for Windows. A single exe, written in
   Scripts start without a console window, apps that are already running are skipped, and every start is recorded on a timeline.
 - **Small tray app.** The tray part uses plain Win32 and very little memory. It watches for new startup entries, and can turn off entries that an app has switched back on by itself. The window is a separate process that opens on demand and exits when closed.
 
-- **Updates in the app.** LogonLoom asks GitHub once a day for a new version (you can turn this off), shows what's new, and updates and restarts itself when you say so. Downloads are checked against their SHA-256.
+- **Updates in the app.** LogonLoom asks GitHub once a day for a new version (you can turn this off), shows what's new, and updates and restarts itself when you say so. Downloads are checked against their SHA-256. Or turn on **Install updates automatically** in Settings (off by default) and it no longer asks; if a new version doesn't start, the one before it comes back.
 
 The interface is available in English and Simplified Chinese.
 

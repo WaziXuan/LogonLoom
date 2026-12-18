@@ -32,6 +32,7 @@ fn usage() -> &'static str {
   logonloom --ui            只打开管理窗口 / open the window only
   logonloom --scan [--json] [--verify]  列出所有自启项 / list autostart entries
   logonloom --install-task | --uninstall-task [--force]
+  logonloom --auto-update on|off  自动安装更新 / install updates without asking
   logonloom --selftest      自检（只在临时目录和测试项上操作） / self-test"
 }
 
@@ -90,6 +91,13 @@ fn main() {
         "--check" => {
             core::attach_console();
             cli_check()
+        }
+        "--auto-update" => {
+            core::attach_console();
+            report(match args.get(1).map(String::as_str) {
+                Some(v @ ("on" | "off")) => AppConfig::update(|c| c.auto_update = v == "on").map(|_| ()),
+                _ => Err("--auto-update on|off".into()),
+            })
         }
         "--sleep" => {
             // Harmless long-running stand-in used by the self-test.

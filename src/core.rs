@@ -259,6 +259,8 @@ pub struct AppConfig {
     pub mine_ids: Vec<String>,
     pub notify_new_entries: bool,
     pub no_update_check: bool,
+    /// Install a new version without asking, once nothing of LogonLoom is in use.
+    pub auto_update: bool,
     pub notes: std::collections::BTreeMap<String, String>,
 }
 
