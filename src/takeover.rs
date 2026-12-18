@@ -285,7 +285,7 @@ pub fn self_task_problem() -> Option<String> {
         return Some(t("LogonLoom 的登录任务已禁用。", "The LogonLoom sign-in task is disabled.").into());
     }
     let Some(a) = ti.exec_actions.iter().find(|a| exe_matches(&a.path)) else {
-        return Some(tf!("LogonLoom 的登录任务指向其他位置：{}", "The LogonLoom sign-in task points to another location: {}", ti.exec_actions.iter().map(|a| a.path.clone()).collect::<Vec<_>>().join(", ")));
+        return Some(tf!("登录任务指向其他位置的 LogonLoom。\n{}", "The sign-in task points to LogonLoom in another location.\n{}", ti.exec_actions.iter().map(|a| a.path.clone()).collect::<Vec<_>>().join(", ")));
     };
     // Exactly how `main` reads it: first argument, case-sensitive.
     if a.args.split_whitespace().next() != Some("--autostart") {

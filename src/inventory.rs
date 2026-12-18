@@ -66,6 +66,9 @@ pub struct StartupEntry {
     pub fingerprint: String,
     pub ambiguous_path: bool,
     pub elevated: bool,
+    /// Changing it takes administrator rights: Windows asks first.
+    #[serde(default)]
+    pub needs_admin: bool,
 }
 
 impl StartupEntry {
@@ -74,7 +77,7 @@ impl StartupEntry {
             id, kind, machine, location, value_name, name, raw_command: raw, exe: None, args: String::new(), work_dir: String::new(),
             state: NativeState::Enabled, file: FileState::Unknown, publisher: String::new(), signature: String::new(), tier: Tier::ThirdParty,
             health: Health::Ok, health_note: String::new(), can_toggle: false, toggle_block: String::new(), can_take_over: false, approved: None,
-            managed: false, source_label: label, extra: String::new(), fingerprint: String::new(), ambiguous_path: false, elevated: false,
+            managed: false, source_label: label, extra: String::new(), fingerprint: String::new(), ambiguous_path: false, elevated: false, needs_admin: false,
         }
     }
     fn warn(&mut self, h: Health, note: impl Into<String>) {
@@ -348,12 +351,12 @@ fn hkey(machine: bool) -> RegKey {
 fn scan_run(r: &mut ScanResult) {
     // (machine, view flag, path, is RunOnce, StartupApproved sub key, label)
     let srcs: [(bool, u32, &str, bool, &str, &str); 6] = [
-        (false, KEY_WOW64_64KEY, r"Software\Microsoft\Windows\CurrentVersion\Run", false, "Run", "HKCU Run"),
-        (false, KEY_WOW64_64KEY, r"Software\Microsoft\Windows\CurrentVersion\RunOnce", true, "", "HKCU RunOnce"),
-        (true, KEY_WOW64_64KEY, r"Software\Microsoft\Windows\CurrentVersion\Run", false, "Run", "HKLM Run"),
-        (true, KEY_WOW64_32KEY, r"Software\Microsoft\Windows\CurrentVersion\Run", false, "Run32", "HKLM Run (32)"),
-        (true, KEY_WOW64_64KEY, r"Software\Microsoft\Windows\CurrentVersion\RunOnce", true, "", "HKLM RunOnce"),
-        (true, KEY_WOW64_32KEY, r"Software\Microsoft\Windows\CurrentVersion\RunOnce", true, "", "HKLM RunOnce (32)"),
+        (false, KEY_WOW64_64KEY, r"Software\Microsoft\Windows\CurrentVersion\Run", false, "Run", t("注册表", "Registry")),
+        (false, KEY_WOW64_64KEY, r"Software\Microsoft\Windows\CurrentVersion\RunOnce", true, "", t("注册表（仅一次）", "Registry (once)")),
+        (true, KEY_WOW64_64KEY, r"Software\Microsoft\Windows\CurrentVersion\Run", false, "Run", t("注册表（所有用户）", "Registry (all users)")),
+        (true, KEY_WOW64_32KEY, r"Software\Microsoft\Windows\CurrentVersion\Run", false, "Run32", t("注册表（所有用户）", "Registry (all users)")),
+        (true, KEY_WOW64_64KEY, r"Software\Microsoft\Windows\CurrentVersion\RunOnce", true, "", t("注册表（仅一次）", "Registry (once)")),
+        (true, KEY_WOW64_32KEY, r"Software\Microsoft\Windows\CurrentVersion\RunOnce", true, "", t("注册表（仅一次）", "Registry (once)")),
     ];
     for (machine, view, path, once, ap, label) in srcs {
         let Ok(k) = hkey(machine).open_subkey_with_flags(path, KEY_READ | view) else { continue };
@@ -533,14 +536,81 @@ fn scan_tasks(r: &mut ScanResult) {
     }
 }
 
+pub mod services {
+    use super::*;
+    use std::io;
+    use windows::Win32::System::Services::*;
+    use windows::core::PCWSTR;
+
+    const ROOT: &str = r"SYSTEM\CurrentControlSet\Services";
+
+    fn key(name: &str) -> io::Result<RegKey> {
+        RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(format!("{ROOT}\\{name}"), KEY_READ)
+    }
+
+    /// (start type, automatic with delay)
+    pub fn read_start(name: &str) -> io::Result<(u32, bool)> {
+        let k = key(name)?;
+        let start: u32 = k.get_value("Start")?;
+        Ok((start, start == 2 && k.get_value::<u32, _>("DelayedAutostart").unwrap_or(0) == 1))
+    }
+
+    /// Belongs to Windows (or cannot be told): never changed.
+    pub fn windows_exe(exe: Option<&str>) -> bool {
+        exe.is_none_or(core::is_under_windows)
+    }
+
+    pub fn is_windows(name: &str) -> bool {
+        match key(name) {
+            Ok(k) => windows_exe(split_command(&k.get_value::<String, _>("ImagePath").unwrap_or_default(), &file_exists).exe.as_deref()),
+            // No such service: the write will say so.
+            Err(_) => false,
+        }
+    }
+
+    pub fn start_text(start: u32, delayed: bool) -> &'static str {
+        match (start, delayed) {
+            (2, true) => t("自动（延迟启动）", "Automatic (delayed start)"),
+            (2, _) => t("自动", "Automatic"),
+            (3, _) => t("手动", "Manual"),
+            (4, _) => t("已禁用", "Disabled"),
+            _ => t("未知", "Unknown"),
+        }
+    }
+
+    /// Start type only; a running service keeps running.
+    pub fn set_start(name: &str, start: u32, delayed: bool) -> windows::core::Result<()> {
+        unsafe {
+            let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT)?;
+            let w = core::wide(name);
+            let r = OpenServiceW(scm, PCWSTR(w.as_ptr()), SERVICE_CHANGE_CONFIG).and_then(|h| {
+                let r = ChangeServiceConfigW(h, ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE), SERVICE_START_TYPE(start), SERVICE_ERROR(SERVICE_NO_CHANGE), None, None, None, None, None, None, None).and_then(|_| {
+                    if start != 2 {
+                        return Ok(());
+                    }
+                    let d = SERVICE_DELAYED_AUTO_START_INFO { fDelayedAutostart: delayed.into() };
+                    ChangeServiceConfig2W(h, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, Some(&d as *const _ as *const _))
+                });
+                let _ = CloseServiceHandle(h);
+                r
+            });
+            let _ = CloseServiceHandle(scm);
+            r
+        }
+    }
+}
+
 fn scan_services(r: &mut ScanResult) {
+    // Services LogonLoom has switched to manual stay in the list, or there would be no way back.
+    let changed: std::collections::HashSet<String> = crate::changes::history().into_iter().filter(|r| r.after.service.is_some()).map(|r| r.entry_id).collect();
     let Ok(root) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(r"SYSTEM\CurrentControlSet\Services", KEY_READ) else { return };
     let status = service_status_map();
     for name in root.enum_keys().filter_map(Result::ok) {
         let Ok(k) = root.open_subkey_with_flags(&name, KEY_READ) else { continue };
         let start: u32 = k.get_value("Start").unwrap_or(99);
         let ty: u32 = k.get_value("Type").unwrap_or(0);
-        if start != 2 || ty & 0x30 == 0 {
+        let id = format!("service:{}", name.to_lowercase());
+        if (start != 2 && !changed.contains(&id)) || ty & 0x30 == 0 {
             continue;
         }
         let delayed: u32 = k.get_value("DelayedAutostart").unwrap_or(0);
@@ -549,13 +619,13 @@ fn scan_services(r: &mut ScanResult) {
         if display.starts_with('@') {
             display = name.clone();
         }
-        let id = format!("service:{}", name.to_lowercase());
-        let mut e = StartupEntry::new(SourceKind::Service, true, id, format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{name}"), name.clone(), display, image.clone(), t("服务（自动）", "Service (automatic)").into());
+        let mut e = StartupEntry::new(SourceKind::Service, true, id, format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{name}"), name.clone(), display, image.clone(), t("服务", "Service").into());
+        e.state = if start == 2 { NativeState::Enabled } else { NativeState::Disabled };
         let p = split_command(&image, &file_exists);
         e.exe = p.exe;
         e.args = p.args;
         e.ambiguous_path = p.ambiguous;
-        e.extra = format!("{}{}", if delayed == 1 { t("延迟启动", "delayed") } else { t("自动", "automatic") }, match status.get(&name.to_lowercase()) {
+        e.extra = format!("{}{}", services::start_text(start, start == 2 && delayed == 1), match status.get(&name.to_lowercase()) {
             Some(4) => t("；运行中", "; running"),
             Some(1) => t("；已停止", "; stopped"),
             Some(_) => t("；状态正在更改", "; pending"),
@@ -716,12 +786,9 @@ fn finish(e: &mut StartupEntry, opt: &ScanOptions) {
     // Capabilities.
     match e.kind {
         SourceKind::Run | SourceKind::StartupFolder => {
-            if e.machine {
-                e.toggle_block = t("此项目适用于所有用户，更改需要管理员权限。暂不支持。", "This item applies to all users and needs administrator rights, which isn't supported yet.").into();
-            } else {
-                e.can_toggle = true;
-                e.can_take_over = e.exe.is_some() || e.kind == SourceKind::StartupFolder;
-            }
+            e.can_toggle = true;
+            e.needs_admin = e.machine;
+            e.can_take_over = e.exe.is_some() || e.kind == SourceKind::StartupFolder;
         }
         SourceKind::Task => {
             e.can_toggle = !e.location.to_lowercase().starts_with(r"\microsoft\");
@@ -732,10 +799,22 @@ fn finish(e: &mut StartupEntry, opt: &ScanOptions) {
                 e.can_toggle = false;
                 e.toggle_block = t("请在 LogonLoom 的“设置”中更改。", "Change this in LogonLoom Settings.").into();
             }
+            e.needs_admin = e.can_toggle && tasks::write_refused(&e.location);
         }
         SourceKind::RunOnce => e.toggle_block = t("此项目仅运行一次，为只读。", "This item runs only once and is read-only.").into(),
-        SourceKind::Service => e.toggle_block = t("更改服务需要管理员权限。暂不支持。", "Changing services needs administrator rights, which isn't supported yet.").into(),
+        SourceKind::Service => {
+            e.can_toggle = !services::windows_exe(e.exe.as_deref());
+            e.needs_admin = e.can_toggle;
+            if !e.can_toggle {
+                e.toggle_block = t("此服务由 Windows 管理。", "This service is managed by Windows.").into();
+            }
+        }
         SourceKind::Special => e.toggle_block = t("此项目为只读。", "This item is read-only.").into(),
+    }
+    if e.state == NativeState::Unknown {
+        // Unknown what it is now, so nothing to switch from.
+        (e.can_toggle, e.can_take_over, e.needs_admin) = (false, false, false);
+        e.toggle_block = t("无法识别此项目的状态数据。", "The state of this item isn't recognized.").into();
     }
     // Tier.
     e.managed = opt.managed_origin_ids.iter().any(|m| m == &e.id);

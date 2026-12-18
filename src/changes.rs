@@ -1,7 +1,7 @@
 //! Every on/off change goes through here: snapshot → pending record → write → read back → completed.
 //! Undo is three-way: only restores when the value is still what we wrote.
 
-use base64_lite as b64;
+pub use base64_lite as b64;
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +11,7 @@ use crate::tasks;
 use crate::tf;
 
 /// Tiny base64 so we do not need another crate.
-mod base64_lite {
+pub mod base64_lite {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     pub fn enc(d: &[u8]) -> String {
         let mut s = String::new();
@@ -44,7 +44,7 @@ mod base64_lite {
 pub enum Action { Disable, Enable, TakeOver, Release, AutoReclaim, Undo }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Status { Pending, Completed, Failed, Undone, Conflict }
+pub enum Status { Pending, Completed, Failed, Undone, Conflict, Cancelled }
 
 /// The native switch of one entry at one moment.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
@@ -58,6 +58,28 @@ pub struct Switch {
     pub task_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_enabled: Option<bool>,
+    /// Service name, its start type (2 automatic, 3 manual, 4 disabled) and "automatic, delayed".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delayed: bool,
+}
+
+/// Why a write did not happen.
+pub enum Fail { Denied, Other(String) }
+
+impl From<std::io::Error> for Fail {
+    fn from(e: std::io::Error) -> Self {
+        if e.kind() == std::io::ErrorKind::PermissionDenied { Fail::Denied } else { Fail::Other(e.to_string()) }
+    }
+}
+
+impl From<windows::core::Error> for Fail {
+    fn from(e: windows::core::Error) -> Self {
+        if e.code() == windows::Win32::Foundation::E_ACCESSDENIED { Fail::Denied } else { Fail::Other(e.to_string()) }
+    }
 }
 
 impl Switch {
@@ -68,11 +90,33 @@ impl Switch {
         if let Some(p) = &self.task_path {
             return format!("{p}: {}", if self.task_enabled == Some(true) { t("启用", "Enable") } else { t("禁用", "Disable") });
         }
+        if self.service.is_some() {
+            return crate::inventory::services::start_text(self.start.unwrap_or(99), self.delayed).into();
+        }
         approved::hex(self.data_bytes().as_deref())
+    }
+    /// The same on/off value, whatever it belongs to.
+    pub fn same(&self, o: &Switch) -> bool {
+        self.task_enabled == o.task_enabled && self.data == o.data && self.start == o.start && self.delayed == o.delayed
+    }
+    /// The same switch in Windows, whatever its value.
+    pub fn same_place(&self, o: &Switch) -> bool {
+        self.approved == o.approved && self.task_path == o.task_path && self.service == o.service
+    }
+    /// For the log.
+    pub fn place(&self) -> String {
+        self.task_path.clone().or(self.service.clone()).or(self.approved.as_ref().map(|a| format!("{}\\{}", a.sub_key, a.value_name))).unwrap_or_default()
+    }
+    /// Certainly out of reach for a normal user. (Tasks differ one by one: there the attempt tells.)
+    fn needs_admin(&self) -> bool {
+        self.service.is_some() || self.approved.as_ref().is_some_and(|a| a.machine)
     }
     pub fn is_enabled(&self) -> bool {
         if self.task_path.is_some() {
             return self.task_enabled == Some(true);
+        }
+        if self.service.is_some() {
+            return self.start == Some(2);
         }
         approved::parse(self.data_bytes().as_deref()) != crate::inventory::NativeState::Disabled
     }
@@ -106,6 +150,7 @@ pub fn capture(e: &StartupEntry) -> Result<Switch, String> {
             let en = tasks::get_enabled(&e.location).map_err(|x| x.to_string())?;
             Ok(Switch { task_path: Some(e.location.clone()), task_enabled: Some(en), ..Default::default() })
         }
+        SourceKind::Service => read_like(&Switch { service: Some(e.value_name.clone()), ..Default::default() }),
         _ => {
             let a = e.approved.clone().ok_or_else(|| t("此项目不支持启用或禁用。", "This item can't be enabled or disabled.").to_string())?;
             let d = approved::try_read(&a).map_err(|x| tf!("无法读取当前状态：{}", "Couldn't read the current state: {}", x))?;
@@ -120,23 +165,50 @@ pub fn read_like(s: &Switch) -> Result<Switch, String> {
         let en = tasks::get_enabled(p).map_err(|x| x.to_string())?;
         return Ok(Switch { task_path: Some(p.clone()), task_enabled: Some(en), ..Default::default() });
     }
+    if let Some(n) = &s.service {
+        let (start, delayed) = crate::inventory::services::read_start(n).map_err(|x| tf!("无法读取当前状态：{}", "Couldn't read the current state: {}", x))?;
+        return Ok(Switch { service: Some(n.clone()), start: Some(start), delayed, ..Default::default() });
+    }
     let a = s.approved.clone().ok_or("empty switch")?;
     let d = approved::try_read(&a).map_err(|x| tf!("无法读取当前状态：{}", "Couldn't read the current state: {}", x))?;
     Ok(Switch { approved: Some(a), data: d.map(|x| b64::enc(&x)), ..Default::default() })
 }
 
-fn apply(s: &Switch) -> Result<(), String> {
+/// Write with the rights this process has.
+pub fn apply(s: &Switch) -> Result<(), Fail> {
     if let Some(p) = &s.task_path {
-        return tasks::set_enabled(p, s.task_enabled == Some(true)).map_err(|e| e.to_string());
+        return Ok(tasks::set_enabled(p, s.task_enabled == Some(true))?);
     }
-    let a = s.approved.as_ref().ok_or("empty switch")?;
-    approved::write(a, s.data_bytes().as_deref()).map_err(|e| e.to_string())
+    if let Some(n) = &s.service {
+        return Ok(crate::inventory::services::set_start(n, s.start.unwrap_or(99), s.delayed)?);
+    }
+    let a = s.approved.as_ref().ok_or(Fail::Other("empty switch".into()))?;
+    Ok(approved::write(a, s.data_bytes().as_deref())?)
+}
+
+/// Write, with administrator rights when that is what it takes. `ask`: the user is there and has just
+/// asked for this; work in the background never raises a prompt.
+fn apply_asking(from: &Switch, to: &Switch, ask: bool) -> Result<(), String> {
+    let refused = || Err(t("此更改需要管理员权限。", "This change needs administrator rights.").to_string());
+    if to.needs_admin() && !crate::elevate::is_elevated() {
+        return if ask { crate::elevate::change(from, to) } else { refused() };
+    }
+    match apply(to) {
+        Ok(()) => Ok(()),
+        Err(Fail::Denied) if ask => crate::elevate::change(from, to),
+        Err(Fail::Denied) => refused(),
+        Err(Fail::Other(e)) => Err(e),
+    }
 }
 
 /// The switch that means on/off for this entry, keeping the same location.
 pub fn target(before: &Switch, enabled: bool) -> Switch {
     if before.task_path.is_some() {
         return Switch { task_enabled: Some(enabled), ..before.clone() };
+    }
+    if before.service.is_some() {
+        // Off = manual, not disabled: whatever needs the service can still start it.
+        return Switch { start: Some(if enabled { 2 } else { 3 }), delayed: false, ..before.clone() };
     }
     Switch { data: Some(b64::enc(&approved::compose(enabled))), ..before.clone() }
 }
@@ -147,7 +219,13 @@ pub fn set_enabled(e: &StartupEntry, enabled: bool, action: Action, managed_item
     }
 
     let before = capture(e)?;
-    let after = target(&before, enabled);
+    let mut after = target(&before, enabled);
+    // A service goes back to the kind of automatic start it had.
+    if enabled && after.service.is_some() {
+        if let Some(r) = history().into_iter().find(|r| r.entry_id == e.id && r.status == Status::Completed && r.before.start == Some(2)) {
+            after.delayed = r.before.delayed;
+        }
+    }
     write(&e.id, &e.name, &e.source_label, action, before, after, managed_item, None, note)
 }
 
@@ -160,9 +238,11 @@ pub fn write(entry_id: &str, name: &str, source: &str, action: Action, before: S
     };
     // Refuse to change anything we could not record first.
     core::append_jsonl(&paths::changes(), &rec).map_err(|e| tf!("无法写入更改历史记录，未进行更改：{}", "Nothing was changed because the change history couldn't be written: {}", e))?;
-    let result = apply(&after).and_then(|_| {
+    // Undoing to the value that is already there writes nothing.
+    let result = if before.same(&after) { Ok(()) } else { apply_asking(&before, &after, action != Action::AutoReclaim) }.and_then(|_| {
         let now = read_like(&after)?;
-        if now.is_enabled() != after.is_enabled() || (now.task_path.is_none() && now.data != after.data) {
+        if !now.same(&after) {
+            // Someone else wrote in between: their value stays.
             return Err(tf!("无法验证更改：{}", "Couldn't verify the change: {}", now.describe()));
         }
         Ok(())
@@ -176,9 +256,13 @@ pub fn write(entry_id: &str, name: &str, source: &str, action: Action, before: S
             Ok(rec)
         }
         Err(err) => {
-            let _ = apply(&before);
-            rec.status = Status::Failed;
-            rec.error = err.clone();
+            if err == crate::elevate::cancelled() {
+                rec.status = Status::Cancelled;
+            } else {
+                rec.status = Status::Failed;
+                rec.error = err.clone();
+            }
+            rec.at = Local::now();
             let _ = core::append_jsonl(&paths::changes(), &rec);
             Err(err)
         }
@@ -205,6 +289,8 @@ pub fn history() -> Vec<Record> {
             r.status = Status::Undone;
         }
     }
+    // Where the user said no, nothing happened.
+    latest.retain(|r| r.status != Status::Cancelled);
     latest.reverse();
     latest
 }
@@ -214,10 +300,9 @@ pub enum Verdict { Restore, AlreadyRestored, Conflict }
 
 /// before = A, what we wrote = B, now = C. Strict: only an exact match counts as ours.
 pub fn judge(a: &Switch, b: &Switch, c: &Switch) -> Verdict {
-    let same = |x: &Switch, y: &Switch| x.task_enabled == y.task_enabled && x.data == y.data;
-    if same(c, b) {
+    if c.same(b) {
         Verdict::Restore
-    } else if same(c, a) {
+    } else if c.same(a) {
         Verdict::AlreadyRestored
     } else {
         Verdict::Conflict
@@ -277,13 +362,14 @@ pub fn undo(op_id: &str) -> Result<String, String> {
 }
 
 /// After a crash: any record whose last state is Pending is checked against the registry.
-pub fn recover_pending() -> Vec<String> {
+/// `older_than`: leave alone what may still be in progress (a permission prompt can stay open for minutes).
+pub fn recover_pending(older_than: chrono::Duration) -> Vec<String> {
     let mut notes = vec![];
-    for r in history().into_iter().filter(|r| r.status == Status::Pending) {
+    for r in history().into_iter().filter(|r| r.status == Status::Pending && Local::now() - r.at > older_than) {
         let Ok(now) = read_like(&r.after) else { continue };
         let mut fixed = r.clone();
         fixed.at = Local::now();
-        if now.is_enabled() == r.after.is_enabled() {
+        if now.same(&r.after) {
             fixed.status = Status::Completed;
             fixed.note = t("LogonLoom 意外退出后，已确认更改生效", "Confirmed after an unexpected exit").into();
         } else {

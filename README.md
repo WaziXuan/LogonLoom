@@ -37,3 +37,13 @@ logonloom --selftest [pure|orchestrate|system]
 `--selftest system` 只会写名为 `LogonLoomSelfTest` 的 HKCU Run 测试值，结束后会清理掉。在 Claude 桌面版里要通过真实终端运行，否则注册表写入会被虚拟化。
 
 设计见 [docs/DESIGN.md](docs/DESIGN.md)，界面与用词规则见 [docs/UI.md](docs/UI.md)，致谢见 [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md)。许可证：MIT。
+
+## 管理员权限
+
+所有用户的启动项、第三方服务和一部分计划任务，更改时需要管理员权限。LogonLoom 平时不提权；更改这些项目时，用 `runas` 把同一个程序启动一次，只做这一项更改（`src/elevate.rs`）：
+
+- 请求里只有“哪个开关、现在的值、要改成的值”，没有程序路径或命令；辅助进程自己再核对一遍，Windows 自带的服务和 `\Microsoft\` 下的任务一律拒绝。
+- 当前值与窗口看到的不一致就不写；写完读回。结果只通过退出码返回，辅助进程不读写用户文件夹。
+- 思路参考 Argus 的一次性 UAC 助手，代码为自行编写。
+
+已知限制：程序装在用户可写的 `%LOCALAPPDATA%\Programs`，而且没有代码签名，所以 Windows 会显示“未知发布者”。已经能以你的身份运行的恶意软件，可以先替换这个程序，再等你点“是”。没有主动更改带盾牌的项目时看到提示，请选“否”。

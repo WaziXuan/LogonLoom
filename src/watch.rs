@@ -71,7 +71,8 @@ pub fn reclaim(scan: &ScanResult, cfg: &mut ManagedConfig) -> Vec<String> {
         let it = cfg.items.iter().find(|i| i.id == id).unwrap().clone();
         let o = it.origin.as_ref().unwrap();
         let Some(e) = scan.entries.iter().find(|x| x.id == o.entry_id) else { continue };
-        if e.state != NativeState::Enabled || !e.can_toggle {
+        // Nothing in the background asks for administrator rights.
+        if e.state != NativeState::Enabled || !e.can_toggle || e.needs_admin {
             continue;
         }
         // Only when it still points at the program we took over.

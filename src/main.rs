@@ -3,6 +3,7 @@
 
 pub mod changes;
 pub mod core;
+pub mod elevate;
 pub mod icon;
 pub mod inventory;
 pub mod orchestrate;
@@ -35,6 +36,11 @@ fn usage() -> &'static str {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // First of all: the helper may run under an administrator's account and leaves no traces there.
+    if args.first().map(String::as_str) == Some(elevate::ARG) {
+        tasks::com_init();
+        std::process::exit(elevate::serve(args.get(1).map(String::as_str).unwrap_or("")));
+    }
     paths::ensure();
     let cfg = AppConfig::load();
     core::set_english(cfg.english);
@@ -96,6 +102,7 @@ fn main() {
             ui::run(ui::Options { shot, theme: opt("--theme="), size: opt("--size="), tab: opt("--tab="), play: opt("--play=").zip(opt("--root=")), glass: args.iter().any(|a| a == "--glass") });
             0
         }
+        "--menu-demo" => tray::menu_demo(),
         "--help" | "-h" | "/?" => {
             core::attach_console();
             println!("{}", usage().replace("{ver}", VERSION));

@@ -23,6 +23,7 @@ const WM_TIP: u32 = WM_APP + 3;
 const ID_OPEN: usize = 1;
 const ID_LAUNCH: usize = 2;
 const ID_RESCAN: usize = 3;
+const ID_LAST: usize = 4;
 const ID_EXIT: usize = 9;
 
 static HWND_RAW: AtomicIsize = AtomicIsize::new(0);
@@ -146,7 +147,7 @@ static NOTE_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 fn open_window(timeline: bool) {
     use std::os::windows::process::CommandExt;
     // An open window comes to the front at once, without starting a process.
-    if crate::ui::show_existing() {
+    if if timeline { crate::ui::show_existing_timeline() } else { crate::ui::show_existing() } {
         return;
     }
     let mut c = std::process::Command::new(paths::exe());
@@ -191,7 +192,7 @@ pub fn run(autostart: bool) -> i32 {
         let _keep = m; // HANDLE has no Drop: the mutex lives as long as the process.
     }
     core::log(format!("tray start (autostart={autostart})"));
-    for n in changes::recover_pending() {
+    for n in changes::recover_pending(chrono::Duration::minutes(3)) {
         core::log(format!("recovered: {n}"));
     }
     let recovered = crate::takeover::recover();
@@ -229,13 +230,29 @@ pub fn run(autostart: bool) -> i32 {
             DispatchMessageW(&msg);
         }
     }
-    remove_icon();
     let runs: Vec<_> = std::mem::take(&mut *RUNS.lock().unwrap());
     for r in runs.into_iter().filter(|r| !r.is_finished()) {
         core::log("tray leaves after the run in progress");
         let _ = r.join();
     }
+    remove_icon();
     0
+}
+
+/// For looking at the menu during development: shows it once, starts nothing, touches no tray.
+pub fn menu_demo() -> i32 {
+    if create_demo_window().is_ok() {
+        show_menu(hwnd());
+    }
+    0
+}
+
+fn create_demo_window() -> windows::core::Result<()> {
+    unsafe {
+        let h = CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("Static"), windows::core::w!("LogonLoom menu"), WINDOW_STYLE(0), 0, 0, 0, 0, None, None, None, None)?;
+        HWND_RAW.store(h.0 as isize, Ordering::SeqCst);
+    }
+    Ok(())
 }
 
 fn autostart_run() {
@@ -396,15 +413,70 @@ fn remove_icon() {
     }
 }
 
+/// Windows draws classic menus light unless the process asks. The same uxtheme call that Explorer and
+/// most tray apps use; exported by number only, so look it up and do without when it is missing.
+fn follow_app_theme() {
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    use windows::core::{w, PCSTR};
+    unsafe {
+        let Ok(ux) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
+        if let (Some(set), Some(flush)) = (GetProcAddress(ux, PCSTR(135 as _)), GetProcAddress(ux, PCSTR(136 as _))) {
+            const ALLOW_DARK: i32 = 1;
+            let set: extern "system" fn(i32) -> i32 = std::mem::transmute(set);
+            let flush: extern "system" fn() = std::mem::transmute(flush);
+            set(ALLOW_DARK);
+            flush();
+        }
+    }
+}
+
+fn running() -> bool {
+    RUNS.lock().unwrap().iter().any(|r| !r.is_finished())
+}
+
+/// The line under "Open": how things stand, and whether there is something to look at.
+fn state_line() -> Option<(String, bool)> {
+    if running() {
+        return Some((t("正在启动应用…", "Starting apps…").into(), false));
+    }
+    // Trying an app again by hand since then counts, as it does in the window.
+    let mut last = std::collections::HashMap::new();
+    let mut logon = false;
+    for r in orchestrate::recent_runs(20) {
+        for (id, s) in r.last {
+            last.entry(id).or_insert(s);
+        }
+        if r.base_kind == "logon" {
+            logon = true;
+            break;
+        }
+    }
+    if !logon || last.is_empty() {
+        return None;
+    }
+    let bad = last.values().filter(|s| s.is_bad()).count();
+    Some(if bad > 0 { (crate::tf!("上次登录：{} 个应用需要注意", "Last sign-in: {} need attention", bad), true) } else { (t("上次登录：全部就绪", "Last sign-in: all ready").into(), false) })
+}
+
 fn show_menu(h: HWND) {
+    follow_app_theme();
+    // The window may have changed the language meanwhile.
+    core::set_english(AppConfig::load().english);
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
-        let item = |id: usize, s: &str| {
+        let put = |id: usize, s: &str, on: bool| {
             let w = core::wide(s);
-            let _ = AppendMenuW(m, MF_STRING, id, PCWSTR(w.as_ptr()));
+            let _ = AppendMenuW(m, if on { MF_STRING } else { MF_STRING | MF_GRAYED }, id, PCWSTR(w.as_ptr()));
         };
+        let item = |id: usize, s: &str| put(id, s, true);
         item(ID_OPEN, t("打开 LogonLoom", "Open LogonLoom"));
-        item(ID_LAUNCH, t("立即启动", "Start now"));
+        if let Some((s, look)) = state_line() {
+            put(ID_LAST, &s, look);
+        }
+        // What a left click does, in bold.
+        let _ = SetMenuDefaultItem(m, ID_OPEN as u32, 0);
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+        put(ID_LAUNCH, t("立即运行启动计划", "Run startup plan now"), !running() && ManagedConfig::load().items.iter().any(|i| i.enabled));
         item(ID_RESCAN, t("检查更改", "Check for changes"));
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
         item(ID_EXIT, t("退出", "Exit"));
@@ -412,6 +484,8 @@ fn show_menu(h: HWND) {
         let _ = GetCursorPos(&mut p);
         let _ = SetForegroundWindow(h);
         let _ = TrackPopupMenu(m, TPM_RIGHTBUTTON, p.x, p.y, None, h, None);
+        // Or the next click elsewhere would not close the menu.
+        let _ = PostMessageW(Some(h), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(m);
     }
 }
@@ -436,6 +510,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_COMMAND => {
                 match wp.0 & 0xffff {
                     ID_OPEN => spawn_ui(),
+                    ID_LAST => open_window(true),
                     ID_LAUNCH => {
                         let h = std::thread::spawn(|| {
                             tasks_com();
@@ -457,7 +532,15 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         });
                     }
                     ID_EXIT => {
-                        remove_icon();
+                        if running() {
+                            // It leaves when the run is over; the icon stays that long.
+                            let mut d = nid();
+                            d.uFlags = NIF_INFO;
+                            d.dwInfoFlags = NIIF_INFO;
+                            copy_into(&mut d.szInfoTitle, t("正在完成启动", "Finishing up"));
+                            copy_into(&mut d.szInfo, t("启动完成后，LogonLoom 将退出。", "LogonLoom exits when all apps have started."));
+                            let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+                        }
                         PostQuitMessage(0);
                     }
                     _ => {}

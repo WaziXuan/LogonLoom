@@ -222,6 +222,14 @@ pub fn set_enabled(path: &str, enabled: bool) -> windows::core::Result<()> {
     unsafe { get(path)?.SetEnabled(vbool(enabled)) }
 }
 
+/// Would Task Scheduler refuse a change by this user? A hint for the window (the attempt decides):
+/// a task's permissions are those of its file. Opened for writing, never written.
+pub fn write_refused(path: &str) -> bool {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let f = format!(r"{root}\System32\Tasks\{}", path.trim_start_matches('\\'));
+    std::fs::OpenOptions::new().write(true).open(f).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
 /// Is an instance running now? Err = could not tell.
 pub fn is_running(path: &str) -> Result<bool, String> {
     unsafe { get(path).and_then(|t| t.State()).map(|s| s == TASK_STATE_RUNNING).map_err(|e| e.to_string()) }
