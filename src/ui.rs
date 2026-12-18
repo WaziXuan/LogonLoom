@@ -2578,7 +2578,7 @@ impl App {
             ui.painter().hline(hr.x_range(), hr.bottom() - 0.5, Stroke::new(1.0, BORDER()));
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                for row in &rows {
+                for (at_row, row) in rows.iter().enumerate() {
                     let e = match row {
                         Row::Head(tier, n, folded) => {
                             let title = match tier {
@@ -2586,13 +2586,16 @@ impl App {
                                 Tier::ThirdParty => t("其他应用", "Other apps"),
                                 Tier::Windows => t("Windows 组件（只读）", "Windows components (read-only)"),
                             };
+                            // Groups are told apart by the space above them, not by a band.
+                            ui.add_space(if at_row == 0 { 4.0 } else { 20.0 });
                             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), if searching { Sense::hover() } else { Sense::click() });
                             let p = ui.painter();
-                            p.rect_filled(r.shrink2(vec2(1.0, 0.0)), 0, if resp.hovered() && !searching { HOVER() } else if pal::is_glass() { if pal::is_dark() { Color32::from_white_alpha(8) } else { Color32::from_black_alpha(7) } } else { BG() });
+                            if resp.hovered() && !searching {
+                                p.rect_filled(r.shrink2(vec2(5.0, 1.5)), 6, HOVER());
+                            }
                             p.text(r.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, if *folded { I_CHEV_R } else { I_CHEV_D }, FontId::new(10.0, icons()), TEXT3());
-                            let g = p.text(r.left_center() + vec2(32.0, 0.0), Align2::LEFT_CENTER, title, FontId::new(12.0, semibold()), TEXT2());
+                            let g = p.text(r.left_center() + vec2(32.0, 0.0), Align2::LEFT_CENTER, title, FontId::new(13.0, semibold()), TEXT());
                             p.text(g.right_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, n.to_string(), FontId::new(12.0, FontFamily::Proportional), TEXT3());
-                            p.hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, BORDER()));
                             if resp.clicked() {
                                 if *folded { collapsed.remove(tier) } else { collapsed.insert(*tier) };
                             }
@@ -2610,7 +2613,9 @@ impl App {
                     }
                     let hover = ui.rect_contains_pointer(rect);
                     let p = ui.painter();
-                    p.hline(egui::Rangef::new(rect.left() + 74.0, rect.right()), rect.bottom() - 0.5, Stroke::new(1.0, BORDER()));
+                    if !matches!(rows.get(at_row + 1), Some(Row::Head(..))) {
+                        p.hline(egui::Rangef::new(rect.left() + 74.0, rect.right()), rect.bottom() - 0.5, Stroke::new(1.0, BORDER()));
+                    }
                     if sel || hover {
                         p.rect_filled(rect.shrink2(vec2(5.0, 1.5)), 6, if sel { SELECTED() } else { HOVER() });
                     }
