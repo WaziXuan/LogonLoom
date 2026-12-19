@@ -1,8 +1,10 @@
 # Replace the installed exe in one atomic step without stopping anything.
 # The running tray keeps the old version; the new window then offers "Restart tray"
 # (otherwise the next logon uses the new version).
+# -From takes another build, such as the published one.
+param([string]$From = (Join-Path $PSScriptRoot '..\target\release\logonloom.exe'))
 $ErrorActionPreference = 'Stop'
-$src = Join-Path $PSScriptRoot '..\target\release\logonloom.exe'
+$src = (Resolve-Path $From).Path
 $dir = Join-Path $env:LOCALAPPDATA 'Programs\LogonLoom'
 $exe = Join-Path $dir 'logonloom.exe'
 $new = Join-Path $dir 'logonloom.new.exe'
