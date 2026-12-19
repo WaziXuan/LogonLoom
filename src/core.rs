@@ -494,9 +494,9 @@ pub mod session {
 
 pub mod procs {
     use super::*;
-    use windows::Win32::Foundation::{CloseHandle, FILETIME};
-    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
-    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, STATUS_INFO_LENGTH_MISMATCH};
+    use windows::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
     use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 
     #[derive(Debug, Clone)]
@@ -504,18 +504,20 @@ pub mod procs {
         pub pid: u32,
         pub name: String,
         pub path: Option<String>,
-        /// False when Windows would not say which session it belongs to.
-        pub session_known: bool,
     }
 
     pub fn image_path(pid: u32) -> Option<String> {
+        open_path(pid).ok()
+    }
+
+    fn open_path(pid: u32) -> windows::core::Result<String> {
         unsafe {
-            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
             let mut buf = vec![0u16; 1024];
             let mut n = buf.len() as u32;
             let r = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut n);
             let _ = CloseHandle(h);
-            r.ok().map(|_| String::from_utf16_lossy(&buf[..n as usize]))
+            r.map(|_| String::from_utf16_lossy(&buf[..n as usize]))
         }
     }
 
@@ -540,35 +542,41 @@ pub mod procs {
     }
 
     /// Processes in the current session, paths not filled in (cheap).
+    /// The system's own list names the session of every process. `ProcessIdToSessionId` refuses to for
+    /// services, so an app whose service has the same exe name (Everything, RustDesk) looked undecidable.
     pub fn in_session_checked() -> Result<Vec<Proc>, String> {
         let sid = session::current_id();
-        let mut out = vec![];
-        unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).map_err(|e| format!("process snapshot: {e}"))?;
-            let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-            let first = Process32FirstW(snap, &mut e).is_ok();
-            if first {
-                loop {
-                    let mut ps = 0u32;
-                    let known = ProcessIdToSessionId(e.th32ProcessID, &mut ps).is_ok();
-                    if !known || ps == sid {
-                        out.push(Proc { pid: e.th32ProcessID, name: from_wide(&e.szExeFile), path: None, session_known: known });
-                    }
-                    if let Err(err) = Process32NextW(snap, &mut e) {
-                        if err.code() != windows::Win32::Foundation::ERROR_NO_MORE_FILES.to_hresult() {
-                            let _ = CloseHandle(snap);
-                            return Err(format!("process snapshot cut short: {err}"));
-                        }
-                        break;
-                    }
-                }
+        let mut size = 1usize << 20;
+        for _ in 0..8 {
+            // u64 keeps the entries aligned.
+            let mut buf = vec![0u64; size / 8];
+            let mut need = 0u32;
+            let r = unsafe { NtQuerySystemInformation(SystemProcessInformation, buf.as_mut_ptr() as _, size as u32, &mut need) };
+            if r == STATUS_INFO_LENGTH_MISMATCH {
+                // More processes may start before the next try.
+                size = (need as usize).max(size) + (256 << 10);
+                continue;
             }
-            let _ = CloseHandle(snap);
-            if !first {
-                return Err("process snapshot empty".into());
+            r.ok().map_err(|e| format!("process list: {e}"))?;
+            let mut out = vec![];
+            let mut at = 0usize;
+            loop {
+                if at + std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>() > size {
+                    return Err("process list cut short".into());
+                }
+                // SAFETY: inside the buffer (checked above); the name points into the same buffer, or is null for the idle process.
+                let e = unsafe { &*((buf.as_ptr() as *const u8).add(at) as *const SYSTEM_PROCESS_INFORMATION) };
+                if e.SessionId == sid && !e.ImageName.Buffer.is_null() {
+                    let name = unsafe { std::slice::from_raw_parts(e.ImageName.Buffer.0, e.ImageName.Length as usize / 2) };
+                    out.push(Proc { pid: e.UniqueProcessId.0 as usize as u32, name: String::from_utf16_lossy(name), path: None });
+                }
+                if e.NextEntryOffset == 0 {
+                    return Ok(out);
+                }
+                at += e.NextEntryOffset as usize;
             }
         }
-        Ok(out)
+        Err("process list keeps growing".into())
     }
 
     /// Generic hosts whose name alone never proves a target is running.
@@ -589,6 +597,8 @@ pub mod procs {
 
     /// Like `find_running`, but "could not tell" is an error, never "not running":
     /// a failed snapshot, or a process with the right file name whose path cannot be read.
+    /// A process this user may not even look at belongs to another account (RustDesk's service keeps a
+    /// SYSTEM helper in the user's session): for a path that is not the user's app, so it does not count.
     pub fn find_running_checked(m: &str) -> Result<Option<Proc>, String> {
         let m = expand_env(m.trim().trim_matches('"'));
         if m.is_empty() {
@@ -604,25 +614,20 @@ pub mod procs {
             if p.name.to_lowercase() != want_name {
                 continue;
             }
-            let path = image_path(p.pid);
-            if !p.session_known {
-                // Ours or another user's? Only a different path rules it out.
-                if !is_path || path.as_ref().is_none_or(|x| normalize(x) == want_path) {
-                    unknown = Some(p.pid);
-                }
-                continue;
-            }
+            let path = open_path(p.pid);
             if !is_path {
-                p.path = path;
+                p.path = path.ok();
                 return Ok(Some(p));
             }
             match path {
-                Some(x) if normalize(&x) == want_path => {
+                Ok(x) if normalize(&x) == want_path => {
                     p.path = Some(x);
                     return Ok(Some(p));
                 }
-                Some(_) => {}
-                None => unknown = Some(p.pid),
+                Ok(_) => {}
+                // Another account's, or it has ended since.
+                Err(e) if [ERROR_ACCESS_DENIED.to_hresult(), ERROR_INVALID_PARAMETER.to_hresult()].contains(&e.code()) => {}
+                Err(_) => unknown = Some(p.pid),
             }
         }
         match unknown {
@@ -700,6 +705,19 @@ mod tests {
         let name = me.file_name().unwrap().to_string_lossy().to_string();
         assert!(procs::find_running(&me.to_string_lossy().replace('\\', "/")).is_some());
         assert!(procs::find_running(&format!("C:/Nowhere/{name}")).is_none());
+    }
+
+    #[test]
+    fn processes_of_windows_are_not_the_users_app() {
+        // services.exe runs in session 0; winlogon.exe runs as SYSTEM in the user's own session.
+        let dir = expand_env(r"%SystemRoot%\System32");
+        assert!(matches!(procs::find_running_checked(&format!(r"{dir}\services.exe")), Ok(None)));
+        if !crate::elevate::is_elevated() {
+            assert!(matches!(procs::find_running_checked(&format!(r"{dir}\winlogon.exe")), Ok(None)));
+        }
+        let all = procs::in_session_checked().unwrap();
+        assert!(all.iter().any(|p| p.pid == std::process::id()));
+        assert!(all.iter().all(|p| !p.name.eq_ignore_ascii_case("services.exe")));
     }
 }
 
