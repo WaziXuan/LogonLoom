@@ -48,7 +48,7 @@ pub fn compare(scan: &ScanResult, update: bool) -> Vec<Finding> {
             }
         }
     }
-    for e in scan.entries.iter().filter(|e| e.managed && e.state == NativeState::Enabled) {
+    for e in scan.entries.iter().filter(|e| e.managed && e.kind != SourceKind::Task && e.state == NativeState::Enabled) {
         out.push(Finding { kind: "reenabled", entry_id: e.id.clone(), text: tf!("“{}”由启动计划管理，但其 Windows 启动项已重新启用。", "“{}” is managed by the startup plan, but its Windows startup entry is on again.", e.name) });
     }
     if update || first {

@@ -1054,7 +1054,7 @@ fn entry_status(e: &StartupEntry) -> Option<(&'static str, Tone)> {
         Health::Warning => Some((if e.ambiguous_path { t("路径缺少引号", "Unquoted path") } else { t("注意", "Attention") }, Tone::Yellow)),
         Health::Info => Some((if e.ambiguous_path { t("路径缺少引号", "Unquoted path") } else { t("信息", "Info") }, Tone::Gray)),
         // A managed entry is off on purpose: LogonLoom starts it.
-        Health::Ok if e.state == NativeState::Disabled && !e.managed => Some((t("已禁用", "Disabled"), Tone::Gray)),
+        Health::Ok if e.state == NativeState::Disabled && (!e.managed || e.kind == SourceKind::Task) => Some((t("已禁用", "Disabled"), Tone::Gray)),
         Health::Ok => None,
     }
 }
@@ -2536,6 +2536,8 @@ impl App {
                                 }
                             } else if e.can_take_over && primary_button(ui, t("添加到启动计划…", "Add to startup plan…")).clicked() {
                                 action = Some((e.id.clone(), Act::Take));
+                            } else if cannot_add(e) {
+                                ui.add_enabled_ui(false, |ui| button(ui, t("添加到启动计划…", "Add to startup plan…")).on_disabled_hover_text(&e.take_block));
                             }
                             // The name takes what is left.
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -2707,7 +2709,7 @@ impl App {
                         });
                     }
                     cell(ui, c[1], |ui| {
-                        let tag = e.managed.then(|| managed.items.iter().find(|i| i.origin.as_ref().is_some_and(|o| o.entry_id == e.id)).map(|i| tf!("· 启动计划（{}）", "· Startup plan ({})", group_title(i.group).0)).unwrap_or_else(|| t("· 启动计划", "· Startup plan").into()));
+                        let tag = e.managed.then(|| managed.items.iter().find(|i| i.entry_id().as_ref() == Some(&e.id)).map(|i| tf!("· 启动计划（{}）", "· Startup plan ({})", group_title(i.group).0)).unwrap_or_else(|| t("· 启动计划", "· Startup plan").into()));
                         let name = RichText::new(&e.name).size(13.0).color(if e.tier == Tier::Windows { TEXT2() } else { TEXT() });
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let reserve = if tag.is_some() { 110.0 } else { 0.0 };
@@ -2853,7 +2855,7 @@ impl App {
             }
             Act::Open => open_location(&e),
             Act::Goto => {
-                self.focus_item = self.managed.items.iter().find(|i| i.origin.as_ref().is_some_and(|o| o.entry_id == e.id)).map(|i| i.id.clone());
+                self.focus_item = self.managed.items.iter().find(|i| i.entry_id().as_ref() == Some(&e.id)).map(|i| i.id.clone());
                 self.tab = Tab::Managed;
             }
             Act::Take => self.take = Some(TakeDialog { entry: e, group: Group::Medium, delay: 0, deps: vec![], with_task: true }),
@@ -2871,7 +2873,10 @@ impl App {
         let resp = dialog("take", ctx, 480.0, |ui| {
             ui.label(sbt(tf!("将“{}”添加到启动计划？", "Add “{}” to the startup plan?", d.entry.name), 17.0, TEXT()));
             ui.add_space(6.0);
-            let say = if d.entry.needs_admin {
+            let task = d.entry.kind == SourceKind::Task;
+            let say = if task {
+                t("此应用由计划任务启动。LogonLoom 不会更改该任务，应用的权限也保持不变：Windows 仍会在你登录时启动它；如果没有启动，LogonLoom 会运行该任务。其他应用可以等它启动后再启动。", "A scheduled task starts this app. LogonLoom leaves the task and the app's rights as they are: Windows still starts it when you sign in, and LogonLoom runs the task if that doesn't happen. Other apps can wait for it.")
+            } else if d.entry.needs_admin {
                 t("LogonLoom 将在你登录时启动此应用，并为所有用户禁用其原有的 Windows 启动项。其他用户登录时，此应用将不再启动。你可以随时还原。", "LogonLoom starts this app when you sign in and disables its original Windows startup entry for all users. It no longer starts when other users sign in. You can restore it at any time.")
             } else {
                 t("LogonLoom 将在你登录时启动此应用，并禁用其原有的 Windows 启动项。你可以随时还原。", "LogonLoom starts this app when you sign in and disables its original Windows startup entry. You can restore it at any time.")
@@ -2881,11 +2886,14 @@ impl App {
             form_row(ui, 92.0, t("优先级", "Priority"), |ui| {
                 group_picker(ui, &mut d.group);
             });
-            form_row(ui, 92.0, t("登录后延迟", "Delay after sign-in"), |ui| {
-                number(ui, egui::DragValue::new(&mut d.delay).range(0..=3600).suffix(t(" 秒", " s")));
-                ui.label(txt(t("从登录时开始计算", "Counted from sign-in"), 12.0, TEXT3()));
-            });
-            if !others.is_empty() {
+            // Windows decides when a task runs, so a delay or a dependency would promise too much.
+            if !task {
+                form_row(ui, 92.0, t("登录后延迟", "Delay after sign-in"), |ui| {
+                    number(ui, egui::DragValue::new(&mut d.delay).range(0..=3600).suffix(t(" 秒", " s")));
+                    ui.label(txt(t("从登录时开始计算", "Counted from sign-in"), 12.0, TEXT3()));
+                });
+            }
+            if !others.is_empty() && !task {
                 form_row(ui, 92.0, t("依赖应用", "Depends on"), |ui| dep_picker(ui, &others, &mut d.deps));
                 dep_note(ui, 92.0, &others, &d.deps);
             }
@@ -2898,7 +2906,7 @@ impl App {
             ui.add_space(18.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(!busy && (!need_task || d.with_task), |ui| {
-                    if (if d.entry.needs_admin { shield_button(ui, t("添加", "Add"), true) } else { primary_button(ui, t("添加", "Add")) }).clicked() {
+                    if (if d.entry.needs_admin && !task { shield_button(ui, t("添加", "Add"), true) } else { primary_button(ui, t("添加", "Add")) }).clicked() {
                         go = true;
                     }
                 });
@@ -2932,6 +2940,11 @@ fn can_open(e: &StartupEntry) -> bool {
 }
 
 /// Everything that can be done with an entry: the same list behind ⋯, a right click and in the details.
+/// Worth saying why not? (Nobody looks for a part of Windows in the plan.)
+fn cannot_add(e: &StartupEntry) -> bool {
+    !e.managed && !e.can_take_over && !e.take_block.is_empty() && e.tier != Tier::Windows
+}
+
 fn entry_menu(ui: &mut egui::Ui, e: &StartupEntry, mine: bool, on: bool) -> Option<Act> {
     let mut out = None;
     ui.set_min_width(190.0);
@@ -2943,13 +2956,19 @@ fn entry_menu(ui: &mut egui::Ui, e: &StartupEntry, mine: bool, on: bool) -> Opti
     };
     if e.managed {
         item(ui, true, t("在启动计划中查看", "View in startup plan"), Act::Goto);
+        // Off, its task cannot be run by the plan either.
+        if e.kind == SourceKind::Task && e.can_toggle && !on {
+            item(ui, true, t("启用", "Enable"), Act::Switch(true));
+        }
     } else if e.can_toggle {
         item(ui, true, if on { t("禁用", "Disable") } else { t("启用", "Enable") }, Act::Switch(!on));
     }
     if e.can_take_over && !e.managed {
         item(ui, true, t("添加到启动计划…", "Add to startup plan…"), Act::Take);
+    } else if cannot_add(e) {
+        ui.add_enabled(false, egui::Button::new(t("添加到启动计划…", "Add to startup plan…")).frame_when_inactive(false)).on_disabled_hover_text(&e.take_block);
     }
-    if e.managed || e.can_toggle || e.can_take_over {
+    if e.managed || e.can_toggle || e.can_take_over || cannot_add(e) {
         ui.separator();
     }
     item(ui, can_open(e), t("打开文件所在的位置", "Open file location"), Act::Open);
@@ -3087,7 +3106,7 @@ impl App {
         let mut changed = false;
         let launching = self.active.is_some();
         let managed = &mut self.managed;
-        let takeable: Vec<(&str, &str, String, bool)> = self.scan.iter().flat_map(|s| &s.entries).filter(|e| e.can_take_over && !e.managed && e.tier != Tier::Windows).map(|e| (e.id.as_str(), e.name.as_str(), if e.state == NativeState::Enabled { e.source_label.clone() } else { format!("{} · {}", t("已禁用", "Disabled"), e.source_label) }, e.needs_admin)).collect();
+        let takeable: Vec<(&str, &str, String, bool)> = self.scan.iter().flat_map(|s| &s.entries).filter(|e| e.can_take_over && !e.managed && e.tier != Tier::Windows).map(|e| (e.id.as_str(), e.name.as_str(), if e.state == NativeState::Enabled { e.source_label.clone() } else { format!("{} · {}", t("已禁用", "Disabled"), e.source_label) }, e.needs_admin && e.kind != SourceKind::Task)).collect();
         page_header(ui, t("启动计划", "Startup plan"), |ui| {
             ui.add_enabled_ui(!launching && !managed.items.is_empty(), |ui| {
                 if primary_ico_button(ui, I_PLAY, t("立即启动", "Start now")).on_hover_text(t("启动计划中的所有应用。正在运行的应用不会重启。", "Starts every app in the plan. Running apps aren't restarted.")).clicked() {
@@ -3312,7 +3331,11 @@ impl App {
         if it.auto_reclaim {
             parts.push((t("保持禁用原启动项", "Keep original entry disabled").into(), t("如果应用重新启用其 Windows 启动项，则自动将其禁用。", "If the app turns its Windows startup entry back on, disable it automatically.").into(), TEXT3()));
         }
-        parts.push((it.origin.as_ref().map(|o| tf!("来源：{}", "Source: {}", o.source)).unwrap_or_else(|| t("自定义", "Custom").into()), String::new(), TEXT3()));
+        parts.push(match &it.origin {
+            Some(o) => (tf!("来源：{}", "Source: {}", o.source), String::new(), TEXT3()),
+            None if it.target.kind == TargetKind::Task => (t("来源：计划任务", "Source: Scheduled task").into(), t("由 Windows 在登录时启动。如果没有启动，LogonLoom 会运行该任务。", "Windows starts it at sign-in. If that doesn't happen, LogonLoom runs the task.").into(), TEXT3()),
+            None => (t("自定义", "Custom").into(), String::new(), TEXT3()),
+        });
         if !it.notes.trim().is_empty() {
             parts.push((it.notes.trim().to_string(), String::new(), TEXT3()));
         }
@@ -3398,7 +3421,7 @@ impl App {
                 } else {
                     Confirm {
                         title: tf!("从启动计划中删除“{}”？", "Delete “{}” from the startup plan?", it.name),
-                        body: t("Windows 启动设置和正在运行的应用不受影响。", "Windows startup settings and running apps aren't affected.").into(),
+                        body: if it.target.kind == TargetKind::Task { t("计划任务不受影响，Windows 仍会通过它启动此应用。", "The scheduled task isn't affected. Windows still starts the app with it.") } else { t("Windows 启动设置和正在运行的应用不受影响。", "Windows startup settings and running apps aren't affected.") }.into(),
                         button: t("删除", "Delete").into(),
                         item_id: id,
                         service: None,

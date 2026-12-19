@@ -218,6 +218,14 @@ fn yes() -> bool { true }
 fn default_timeout() -> u32 { 120 }
 
 impl ManagedItem {
+    /// The Windows startup entry it stands for. A scheduled task has no `origin`: it is never changed.
+    pub fn entry_id(&self) -> Option<String> {
+        match &self.origin {
+            Some(o) => Some(o.entry_id.clone()),
+            None if self.target.kind == TargetKind::Task => Some(format!("task:\\{}", self.target.path.trim().trim_matches('"').trim_start_matches('\\').to_lowercase())),
+            None => None,
+        }
+    }
     pub fn new(name: &str, target: Target) -> Self {
         ManagedItem {
             id: core::new_id()[..12].to_string(), name: name.into(), enabled: true, group: Group::Medium, order: 0, delay_seconds: 0, target,
@@ -281,7 +289,7 @@ impl ManagedConfig {
         if !taken(name) { name.into() } else { (2..).map(|n| format!("{name} ({n})")).find(|n| !taken(n)).unwrap() }
     }
     pub fn origin_ids(&self) -> Vec<String> {
-        self.items.iter().filter_map(|i| i.origin.as_ref().map(|o| o.entry_id.clone())).collect()
+        self.items.iter().filter_map(ManagedItem::entry_id).collect()
     }
 
     pub fn validate(&self) -> Vec<String> {
@@ -393,6 +401,10 @@ pub trait Launcher: Send + Sync {
     fn windows_starts(&self, _item: &ManagedItem) -> bool {
         false
     }
+    /// Has Windows already started it since the user signed in? (It may have finished since.)
+    fn windows_started(&self, _item: &ManagedItem) -> bool {
+        false
+    }
 }
 
 pub trait Checker: Send + Sync {
@@ -425,7 +437,14 @@ pub fn launch_lock(it: &ManagedItem, wait: Duration) -> Result<core::NamedLock, 
 }
 
 impl Launcher for SilentLauncher {
+    fn windows_started(&self, item: &ManagedItem) -> bool {
+        item.target.kind == TargetKind::Task && tasks::ran_since_logon(&item.target.path)
+    }
+
     fn windows_starts(&self, item: &ManagedItem) -> bool {
+        if item.target.kind == TargetKind::Task {
+            return tasks::starts_at_logon(&item.target.path);
+        }
         let Some(o) = &item.origin else { return false };
         // An unreadable switch counts as on: waiting a little costs less than two copies.
         crate::changes::read_like(&o.original).map(|s| s.is_enabled()).unwrap_or(true) && inventory::entry_exists(&o.entry_id, &o.location, &o.value_name) != Some(false)
@@ -433,7 +452,15 @@ impl Launcher for SilentLauncher {
 
     fn find_running(&self, item: &ManagedItem) -> Result<Option<(u32, String)>, String> {
         if item.target.kind == TargetKind::Task && item.running_match.trim().is_empty() {
-            return Ok(tasks::is_running(&item.target.path)?.then(|| (0, item.target.path.clone())));
+            if tasks::is_running(&item.target.path)? {
+                return Ok(Some((0, item.target.path.clone())));
+            }
+            // Its task may be done while the app runs on, or the user opened the app by hand.
+            let Some(exe) = tasks::find(&item.target.path).filter(|ti| ti.exec_actions.len() == 1).map(|ti| expand_env(ti.exec_actions[0].path.trim().trim_matches('"'))) else { return Ok(None) };
+            if !Path::new(&exe).is_absolute() || !exe.to_lowercase().ends_with(".exe") || procs::is_generic_host(&exe) {
+                return Ok(None);
+            }
+            return procs::find_running_checked(&exe).map(|o| o.map(|p| (p.pid, p.path.unwrap_or(p.name))));
         }
         let m = if item.running_match.trim().is_empty() {
             let exe = match resolve_exe(&item.target) {
@@ -984,17 +1011,25 @@ impl Coordinator {
             }
             // The program switched its Windows autostart on again before the last sign-out: Explorer is about
             // to start it, and knows nothing of our locks. Let it, and step in only when it does not.
+            // The same for a scheduled task, which always stays on.
+            let by_windows = |found: &mut Result<Option<(u32, String)>, String>| {
+                if matches!(found, Ok(None)) && !self.windows_grace.is_zero() && self.launcher.windows_started(it) {
+                    *found = Ok(Some((0, it.target.path.clone())));
+                }
+            };
+            by_windows(&mut found);
             if matches!(found, Ok(None)) && !self.windows_grace.is_zero() && self.launcher.windows_starts(it) {
                 self.step_aside(it);
                 let now = Instant::now();
                 let until = now + self.windows_grace.min(deadline.saturating_duration_since(now) / 2);
-                self.emit(it, ItemState::WaitingCondition, t("其 Windows 启动项已重新启用，正在等待 Windows 启动", "Its Windows startup entry is on again; waiting for Windows to start it"), None);
+                self.emit(it, ItemState::WaitingCondition, if it.target.kind == TargetKind::Task { t("正在等待 Windows 运行此计划任务", "Waiting for Windows to run the scheduled task") } else { t("其 Windows 启动项已重新启用，正在等待 Windows 启动", "Its Windows startup entry is on again; waiting for Windows to start it") }, None);
                 while matches!(found, Ok(None)) && Instant::now() < until {
                     if !self.sleep_until(Instant::now() + Duration::from_millis(500)) {
                         self.emit(it, ItemState::Cancelled, "", None);
                         return false;
                     }
                     found = self.launcher.find_running(it);
+                    by_windows(&mut found);
                 }
             }
             match found {

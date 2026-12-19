@@ -64,6 +64,76 @@ impl TaskInfo {
     }
 }
 
+/// Why the startup plan cannot have this task (None: it can). It must run when this user signs in,
+/// and must be on: Windows runs a disabled task for nobody, not even on request.
+pub fn plan_block(ti: &TaskInfo) -> Option<&'static str> {
+    use crate::core::{session, t};
+    let me = session::token_sid();
+    let other = |who: &str| {
+        let who = who.trim();
+        ["S-1-5-18", "S-1-5-19", "S-1-5-20"].contains(&who) || !who.is_empty() && me.is_some() && session::sid_of(who).is_some_and(|s| Some(s) != me)
+    };
+    let mut logon = ti.triggers.iter().filter(|x| x.0 == TRIGGER_LOGON && x.1).peekable();
+    if logon.peek().is_none() {
+        Some(t("此任务不在登录时运行。", "This task doesn't run at sign-in."))
+    } else if !ti.enabled {
+        Some(t("此任务已禁用。请先启用，然后添加。", "This task is disabled. Enable it first, then add it."))
+    } else if other(&ti.user_id) || logon.all(|x| other(&x.3)) {
+        Some(t("此任务属于其他帐户。", "This task belongs to another account."))
+    } else {
+        None
+    }
+}
+
+/// Will Windows start this task at sign-in by itself?
+pub fn starts_at_logon(path: &str) -> bool {
+    // Unreadable counts as yes: waiting a little costs less than running it twice.
+    find(path).is_none_or(|ti| ti.enabled && ti.triggers.iter().any(|x| x.0 == TRIGGER_LOGON && x.1))
+}
+
+/// Has it run since this sign-in? (A script may be done long before its turn in the plan.)
+pub fn ran_since_logon(path: &str) -> bool {
+    match (find(path).and_then(|ti| ti.last_run), crate::core::session::logon_time()) {
+        (Some(ran), Some(logon)) => ran >= logon - chrono::Duration::seconds(2),
+        _ => false,
+    }
+}
+
+/// Some programs end their task's name with the user's SID; nobody needs to read that.
+pub fn short_name(name: &str) -> &str {
+    match name.find("S-1-5-21-") {
+        Some(i) if i > 0 && name[i + 9..].bytes().all(|b| b.is_ascii_digit() || b == b'-') => match name[..i].trim_end_matches(['_', '-', ' ', '.']) {
+            "" => name,
+            s => s,
+        },
+        _ => name,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_without_the_sid() {
+        assert_eq!(short_name("GHelper_S-1-5-21-1111111111-222222222-3333333333-1001"), "GHelper");
+        assert_eq!(short_name("S-1-5-21-1-2-3"), "S-1-5-21-1-2-3");
+        assert_eq!(short_name("Backup S-1-5-21-x"), "Backup S-1-5-21-x");
+        assert_eq!(short_name("GHelperCharge"), "GHelperCharge");
+    }
+
+    #[test]
+    fn which_tasks_the_plan_can_have() {
+        let me = crate::core::session::user_name();
+        let task = |enabled, kind, on, user: &str| TaskInfo { enabled, user_id: user.into(), triggers: vec![(kind, on, "PT1S".into(), String::new())], ..Default::default() };
+        assert_eq!(plan_block(&task(true, TRIGGER_LOGON, true, &me)), None);
+        assert_eq!(plan_block(&task(true, TRIGGER_LOGON, true, "")), None);
+        for no in [task(false, TRIGGER_LOGON, true, &me), task(true, TRIGGER_BOOT, true, &me), task(true, TRIGGER_LOGON, false, &me), task(true, TRIGGER_LOGON, true, "S-1-5-18"), task(true, TRIGGER_LOGON, true, "SYSTEM")] {
+            assert!(plan_block(&no).is_some(), "{no:?}");
+        }
+    }
+}
+
 /// OLE automation DATE (days since 1899-12-30, local) to a timestamp.
 fn ole_date(d: f64) -> Option<DateTime<Local>> {
     if d <= 1.0 {
@@ -240,6 +310,9 @@ pub fn is_running(path: &str) -> Result<bool, String> {
 pub fn run_safely(path: &str) -> Result<(), String> {
     unsafe {
         let task = get(path).map_err(|e| e.to_string())?;
+        if task.Enabled().is_ok_and(|v| !v.as_bool()) {
+            return Err(crate::core::t("此计划任务已禁用，因此无法运行。请在“启动应用”中启用。", "The task is disabled, so it can't run. Enable it in Startup apps.").into());
+        }
         let policy = task.Definition().and_then(|d| d.Settings()).and_then(|s| { let mut p = TASK_INSTANCES_PARALLEL; s.MultipleInstances(&mut p).map(|_| p) }).map_err(|e| e.to_string())?;
         if policy == TASK_INSTANCES_STOP_EXISTING {
             return Err(crate::core::t("此计划任务设置为“停止现有实例”，可能会重启正在运行的应用，因此未运行。请将任务的“如果此任务已经运行，以下规则适用”改为“请勿启动新实例”。", "This task is set to stop the existing instance, which could restart a running app, so it wasn't run. Set the task's rule to Do not start a new instance.").into());

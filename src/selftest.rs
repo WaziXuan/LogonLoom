@@ -152,6 +152,9 @@ impl Launcher for FakeLauncher {
     fn windows_starts(&self, item: &ManagedItem) -> bool {
         item.name.starts_with("win-")
     }
+    fn windows_started(&self, item: &ManagedItem) -> bool {
+        item.name == "win-done"
+    }
 }
 
 /// tcp conditions on port 1 never pass; others pass after `after` checks.
@@ -202,9 +205,11 @@ fn orchestrate(t: &mut T) {
     // Windows will start this one too: left to Windows, launched only when that does not happen.
     let both = item("win-starts", Group::Low, 0, &[]);
     let both_not = item("win-fails", Group::Low, 0, &[]);
+    // A scheduled script that Windows ran and that has finished since.
+    let done = item("win-done", Group::Low, 0, &[]);
     let mut old_flag = item("already-noskip", Group::Medium, 0, &[]);
     old_flag.skip_if_running = false;
-    cfg.items = vec![steam, rc, clash, watt, broken, after_broken, never, already, off, half, flaky, after_flaky, both, both_not, old_flag];
+    cfg.items = vec![steam, rc, clash, watt, broken, after_broken, never, already, off, half, flaky, after_flaky, both, both_not, done, old_flag];
 
     let fl = Arc::new(FakeLauncher { log: Mutex::new(vec![]), fail: vec!["broken".into()], running: vec!["already".into(), "already-noskip".into()], polls: AtomicUsize::new(0), active: AtomicUsize::new(0), peak: AtomicUsize::new(0), hold: Duration::from_millis(150) });
     let fc = Arc::new(FakeChecker { calls: AtomicUsize::new(0), after: 2 });
@@ -223,6 +228,7 @@ fn orchestrate(t: &mut T) {
     t.check("…a permanent failure stops after three attempts", tries("broken") == 3, tries("broken"));
     t.check("its Windows entry is on again: left to Windows, not started twice", tries("win-starts") == 0, tries("win-starts"));
     t.check("…and started by us when Windows does not", tries("win-fails") == 1, tries("win-fails"));
+    t.check("a task that Windows ran at sign-in and that has finished is not run again", tries("win-done") == 0 && s.last.values().any(|v| *v == ItemState::AlreadyRunning), tries("win-done"));
     t.check("a running program is never started again, whatever the old setting says", tries("already-noskip") == 0, tries("already-noskip"));
     let at = |n: &str| log.iter().find(|(x, _)| x == n).map(|(_, i)| i.duration_since(start).as_secs_f64());
     let last = |n: &str| s.last.values().zip(s.last.keys()).find(|(_, k)| co.summary.lock().unwrap().events.iter().any(|e| &e.item_id == *k && e.item_name == n)).map(|(v, _)| *v);
@@ -328,6 +334,23 @@ fn system(t: &mut T, tmp: &Path) {
     t.check("tcp condition on a live port", ok.0, &ok);
     let bad = NetChecker.check(&Condition::parse("tcp 127.0.0.1:1").unwrap(), Duration::from_secs(2));
     t.check("tcp condition on a closed port", !bad.0, &bad);
+
+    // A scheduled task joins the plan without being changed. (Any of this PC's: it is only read.)
+    let scan = || inventory::scan(&inventory::ScanOptions { verify_signatures: false, mine_ids: &[], managed_origin_ids: &ManagedConfig::load().origin_ids() }).entries;
+    let _ = ManagedConfig::default().save();
+    if let Some(e) = scan().into_iter().find(|e| e.kind == inventory::SourceKind::Task && e.can_take_over) {
+        let before = crate::tasks::find(&e.location).map(|x| format!("{:?}", (x.enabled, x.triggers)));
+        let r = takeover::take_inner(&e, Group::High, 0, &|_| Ok(()), false);
+        let seen = scan().into_iter().find(|x| x.id == e.id);
+        t.check("a scheduled task joins the plan and is shown there, without a warning", r.is_ok() && seen.as_ref().is_some_and(|x| x.managed && !x.health_note.contains("启动两次") && !x.health_note.contains("twice")), (&e.name, r.as_ref().err()));
+        t.check("…only once", takeover::take_inner(&e, Group::High, 0, &|_| Ok(()), false).is_err(), "");
+        if let Ok(it) = r {
+            let gone = takeover::release(&it.id);
+            t.check("…and leaves it again; the task itself never changed", gone.is_ok() && ManagedConfig::load().items.is_empty() && crate::tasks::find(&e.location).map(|x| format!("{:?}", (x.enabled, x.triggers))) == before, &gone);
+        }
+    }
+    let odd: Vec<_> = scan().into_iter().filter(|e| !e.can_take_over && e.take_block.is_empty()).map(|e| e.id).collect();
+    t.check("whatever the plan cannot have says why", odd.is_empty(), &odd);
 
     // 3. HKCU Run value: disable, undo, take over, release — then remove everything.
     let name = "LogonLoomSelfTest";

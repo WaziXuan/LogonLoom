@@ -48,16 +48,16 @@ function New-DemoRoot([bool]$En) {
         $path = "C:\Program Files\$name\$($name -replace ' ').exe"
         $location = switch ($kind) { 'Task' { "\$name" } 'Service' { "HKLM\SYSTEM\CurrentControlSet\Services\$($name -replace ' ')" } 'StartupFolder' { "$name.lnk" } default { "$(if ($Admin) { 'HKLM' } else { 'HKCU' })\Software\Microsoft\Windows\CurrentVersion\Run" } }
         [ordered]@{
-            id = "demo:$($name.ToLower())"; kind = $kind; machine = [bool]$Admin; location = $location; value_name = $name; name = $name
+            id = $(if ($kind -eq 'Task') { "task:\$($name.ToLower())" } else { "demo:$($name.ToLower())" }); kind = $kind; machine = [bool]$Admin; location = $location; value_name = $name; name = $name
             raw_command = "`"$path`""; exe = $path; args = ''; work_dir = ''; state = $(if ($Off) { 'Disabled' } else { 'Enabled' })
             file = $(if ($health -eq 'Error') { 'Missing' } else { 'Present' }); publisher = $pub; signature = ''; tier = $(if ($Mine) { 'Mine' } else { 'ThirdParty' })
-            health = $health; health_note = $note; can_toggle = $true; toggle_block = ''; can_take_over = $kind -ne 'Service'; approved = $null; managed = [bool]$Managed
+            health = $health; health_note = $note; can_toggle = $true; toggle_block = ''; can_take_over = $kind -ne 'Service'; take_block = $(if ($kind -eq 'Service') { L '服务由 Windows 在后台启动，与登录无关。' 'Windows starts services in the background, independent of sign-in.' } else { '' }); approved = $null; managed = [bool]$Managed
             source_label = $label; extra = ''; fingerprint = $path.ToLower(); ambiguous_path = $false; elevated = $false; needs_admin = [bool]$Admin
         }
     }
     $entries = @(
         (Entry 'Proxy Client' StartupFolder $folder 'Contoso' -Off -Mine -Managed)
-        (Entry 'Remote Agent' Task $task 'Contoso' -Off -Mine -Managed)
+        (Entry 'Remote Agent' Task $task 'Contoso' -Mine -Managed)
         (Entry 'Backup Script' Task $task '' -Mine)
         (Entry 'Chat' Run $reg 'Fabrikam, Inc.' -Off -Managed)
         (Entry 'Cloud Drive' Run $reg 'Northwind Traders')
@@ -83,7 +83,8 @@ function New-DemoRoot([bool]$En) {
             (Item c 'Chat' Medium 1 @('a') @())
             (Item d 'Cloud Drive' Low 0 @() @() 5)) | ForEach-Object {
                 $from = $entries | Where-Object name -eq $_.name | Where-Object managed
-                if ($from) { $_.origin = [ordered]@{ entry_id = $from.id; source = $from.source_label; location = $from.location; value_name = $from.value_name; take_over_op = ''; original = @{}; disabled = @{} } }
+                if ($from.kind -eq 'Task') { $_.target.kind = 'Task'; $_.target.path = $from.location; $_.target.args = '' }
+                elseif ($from) { $_.origin = [ordered]@{ entry_id = $from.id; source = $from.source_label; location = $from.location; value_name = $from.value_name; take_over_op = ''; original = @{}; disabled = @{} } }
                 $_
             } }) 'managed.json'
 

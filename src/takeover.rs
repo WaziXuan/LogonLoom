@@ -54,7 +54,7 @@ pub fn take(e: &StartupEntry, group: Group, delay: u32, customize: &dyn Fn(&mut 
 /// `require_self_task` is false only in self-tests.
 pub fn take_inner(e: &StartupEntry, group: Group, delay: u32, customize: &dyn Fn(&mut ManagedItem) -> Result<(), String>, require_self_task: bool) -> Result<ManagedItem, String> {
     if !e.can_take_over {
-        return Err(if e.toggle_block.is_empty() { t("此项目不支持添加到启动计划。", "This item can't be added to the startup plan.").into() } else { e.toggle_block.clone() });
+        return Err([&e.take_block, &e.toggle_block].into_iter().find(|s| !s.is_empty()).cloned().unwrap_or_else(|| t("此项目不支持添加到启动计划。", "This item can't be added to the startup plan.").into()));
     }
     // Held from the logon-task check to the end, so the task cannot be removed in between.
     let _op = op_lock()?;
@@ -65,6 +65,26 @@ pub fn take_inner(e: &StartupEntry, group: Group, delay: u32, customize: &dyn Fn
     let changed = || Err(t("此启动项刚刚被更改。请刷新后重试。", "This startup entry just changed. Refresh and try again.").to_string());
     if entry_exists(&e.id, &e.location, &e.value_name) == Some(false) || command_changed(e) {
         return changed();
+    }
+    // A scheduled task is left exactly as it is: switched off, nobody could run it, and only the task can
+    // start the app with administrator rights without asking. The plan follows it and steps in if needed.
+    if e.kind == SourceKind::Task {
+        if let Some(why) = tasks::find(&e.location).map_or(Some(t("找不到此任务。", "Task not found.")), |ti| tasks::plan_block(&ti)) {
+            return Err(why.into());
+        }
+        let mut item = ManagedItem::new(&e.name, Target { kind: TargetKind::Task, path: e.location.clone(), args: String::new(), work_dir: String::new(), ps_bypass: false, use_pwsh: false });
+        (item.group, item.delay_seconds) = (group, delay);
+        customize(&mut item)?;
+        let (_, item) = ManagedConfig::update(|cfg| {
+            if cfg.origin_ids().contains(&e.id) {
+                return Err(t("此应用已在启动计划中。", "This app is already in the startup plan.").into());
+            }
+            item.order = cfg.next_order(item.group);
+            item.name = cfg.free_name(&item.name);
+            cfg.items.push(item.clone());
+            Ok(item.clone())
+        })?;
+        return Ok(item);
     }
     let direct = |exe: &str| Target { kind: TargetKind::Exe, path: exe.into(), args: e.args.clone(), work_dir: e.work_dir.clone(), ps_bypass: false, use_pwsh: false };
     let target = if e.kind == SourceKind::StartupFolder && e.location.to_lowercase().ends_with(".lnk") {

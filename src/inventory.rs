@@ -59,6 +59,9 @@ pub struct StartupEntry {
     pub can_toggle: bool,
     pub toggle_block: String,
     pub can_take_over: bool,
+    /// Why the startup plan cannot have it.
+    #[serde(default)]
+    pub take_block: String,
     pub approved: Option<ApprovedRef>,
     pub managed: bool,
     pub source_label: String,
@@ -76,7 +79,7 @@ impl StartupEntry {
         StartupEntry {
             id, kind, machine, location, value_name, name, raw_command: raw, exe: None, args: String::new(), work_dir: String::new(),
             state: NativeState::Enabled, file: FileState::Unknown, publisher: String::new(), signature: String::new(), tier: Tier::ThirdParty,
-            health: Health::Ok, health_note: String::new(), can_toggle: false, toggle_block: String::new(), can_take_over: false, approved: None,
+            health: Health::Ok, health_note: String::new(), can_toggle: false, toggle_block: String::new(), can_take_over: false, take_block: String::new(), approved: None,
             managed: false, source_label: label, extra: String::new(), fingerprint: String::new(), ambiguous_path: false, elevated: false, needs_admin: false,
         }
     }
@@ -497,7 +500,7 @@ fn scan_tasks(r: &mut ScanResult) {
             ti.exec_actions.iter().map(|a| format!("{} {}", core::quote(&expand_env(a.path.trim().trim_matches('"'))), a.args).trim().to_string()).collect::<Vec<_>>().join(" && ")
         };
         let id = format!("task:{}", ti.path.to_lowercase());
-        let mut e = StartupEntry::new(SourceKind::Task, true, id, ti.path.clone(), String::new(), ti.name.clone(), raw, t("计划任务", "Scheduled task").into());
+        let mut e = StartupEntry::new(SourceKind::Task, true, id, ti.path.clone(), String::new(), tasks::short_name(&ti.name).to_string(), raw, t("计划任务", "Scheduled task").into());
         if !a0.path.is_empty() {
             let p = split_command(&format!("{} {}", core::quote(&a0.path.replace('"', "")), a0.args), &file_exists);
             e.exe = p.exe;
@@ -511,6 +514,11 @@ fn scan_tasks(r: &mut ScanResult) {
         }
         e.state = if ti.enabled { NativeState::Enabled } else { NativeState::Disabled };
         e.elevated = ti.highest;
+        if !is_ms {
+            let block = tasks::plan_block(&ti);
+            e.can_take_over = block.is_none();
+            e.take_block = block.unwrap_or_default().into();
+        }
         let trig: Vec<String> = ti.triggers.iter().map(|(ty, en, delay, _)| {
             let n = match *ty {
                 tasks::TRIGGER_LOGON => t("登录时", "at logon").to_string(),
@@ -812,32 +820,45 @@ fn finish(e: &mut StartupEntry, opt: &ScanOptions) {
             e.can_toggle = true;
             e.needs_admin = e.machine;
             e.can_take_over = e.exe.as_deref().map_or(e.kind == SourceKind::StartupFolder, crate::takeover::startable);
+            if !e.can_take_over {
+                e.take_block = t("此启动项不是应用或脚本，只能由 Windows 打开。", "This entry isn't an app or a script. Only Windows can open it.").into();
+            }
         }
         SourceKind::Task => {
             e.can_toggle = !e.location.to_lowercase().starts_with(r"\microsoft\");
             if !e.can_toggle {
                 e.toggle_block = t("此任务由 Windows 管理。", "This task is managed by Windows.").into();
+                e.take_block = e.toggle_block.clone();
             }
             if e.id == SELF_TASK_ID {
-                e.can_toggle = false;
+                (e.can_toggle, e.can_take_over) = (false, false);
+                e.take_block = t("LogonLoom 用此任务运行启动计划。", "LogonLoom runs the startup plan with this task.").into();
                 e.toggle_block = t("请在 LogonLoom 的“设置”中更改。", "Change this in LogonLoom Settings.").into();
             }
             e.needs_admin = e.can_toggle && tasks::write_refused(&e.location);
         }
-        SourceKind::RunOnce => e.toggle_block = t("此项目仅运行一次，为只读。", "This item runs only once and is read-only.").into(),
+        SourceKind::RunOnce => {
+            e.toggle_block = t("此项目仅运行一次，为只读。", "This item runs only once and is read-only.").into();
+            e.take_block = t("此项目仅运行一次。", "This item runs only once.").into();
+        }
         SourceKind::Service => {
             e.can_toggle = !services::windows_exe(e.exe.as_deref());
+            e.take_block = t("服务由 Windows 在后台启动，与登录无关。", "Windows starts services in the background, independent of sign-in.").into();
             e.needs_admin = e.can_toggle;
             if !e.can_toggle {
                 e.toggle_block = t("此服务由 Windows 管理。", "This service is managed by Windows.").into();
             }
         }
-        SourceKind::Special => e.toggle_block = t("此项目为只读。", "This item is read-only.").into(),
+        SourceKind::Special => {
+            e.toggle_block = t("此项目为只读。", "This item is read-only.").into();
+            e.take_block = e.toggle_block.clone();
+        }
     }
     if e.state == NativeState::Unknown {
         // Unknown what it is now, so nothing to switch from.
         (e.can_toggle, e.can_take_over, e.needs_admin) = (false, false, false);
         e.toggle_block = t("无法识别此项目的状态数据。", "The state of this item isn't recognized.").into();
+        e.take_block = e.toggle_block.clone();
     }
     // Tier.
     e.managed = opt.managed_origin_ids.iter().any(|m| m == &e.id);
@@ -846,7 +867,8 @@ fn finish(e: &mut StartupEntry, opt: &ScanOptions) {
     } else if is_windows_item(e) {
         e.tier = Tier::Windows;
     }
-    if e.managed {
+    // (A task in the plan stays on: it is what starts the app.)
+    if e.managed && e.kind != SourceKind::Task {
         if e.state == NativeState::Enabled {
             e.warn(Health::Warning, t("此应用由启动计划管理，但其 Windows 启动项已重新启用，可能会启动两次。", "Managed by the startup plan, but its Windows startup entry is on again. It might start twice."));
         }
