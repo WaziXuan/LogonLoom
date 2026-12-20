@@ -7,6 +7,7 @@ pub mod elevate;
 pub mod icon;
 pub mod inventory;
 pub mod orchestrate;
+pub mod scripts;
 pub mod selftest;
 pub mod shot;
 pub mod takeover;
@@ -177,6 +178,12 @@ fn cli_check() -> i32 {
                 }
             }
         }
+    }
+    // Only told: a script that failed says nothing about the startup plan.
+    let notes = scripts::Notes::load();
+    for s in scripts::Config::load().scripts {
+        let r = scripts::look(&s, &notes);
+        println!("script {}  {:?}  {}", s.name, r.state, r.detail.replace('\n', " "));
     }
     match takeover::self_task_problem() {
         None => println!("logon task: ok"),

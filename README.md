@@ -14,6 +14,9 @@ A startup manager and sign-in orchestrator for Windows. A single exe, written in
   - conditions to wait for before starting, and conditions that mean it is ready, such as `tcp 127.0.0.1:8080` or `url … proxy=… expect=204`.
 
   Scripts start without a console window, apps that are already running are skipped, and every start is recorded on a timeline.
+- **My scripts.** Keep an eye on your own scripts in one place, whether a scheduled task runs them or something else that leaves a log. LogonLoom notifies you once when a script, its task or its log goes missing, when it stops, fails or is disabled, or when it hasn't succeeded for longer than you allow. It doesn't change or schedule the scripts.
+
+  ![My scripts](docs/images/scripts-en.png)
 - **Small tray app.** The tray part uses plain Win32 and very little memory. It watches for new startup entries, and can turn off entries that an app has switched back on by itself. The window is a separate process that opens on demand and exits when closed.
 
 - **Updates in the app.** LogonLoom asks GitHub once a day for a new version (you can turn this off), shows what's new, and updates and restarts itself when you say so. Downloads are checked against their SHA-256. Or turn on **Install updates automatically** in Settings (off by default) and it no longer asks; if a new version doesn't start, the one before it comes back.
@@ -48,6 +51,14 @@ logonloom --launch-managed [name...]
 logonloom --take <entry id> [--group High] [--delay N] [--direct] [--ready "<condition>"]... [--reclaim]
 logonloom --install-task | --uninstall-task
 logonloom --selftest [pure|orchestrate|system]
+```
+
+The rules that decide how a script is doing and when you are told are proved with [Z3](https://github.com/Z3Prover/z3), and the proof is compared with the program itself:
+
+```powershell
+pip install z3-solver
+logonloom --selftest table > table.txt
+python proofs/scripts.py table.txt
 ```
 
 `--selftest system` only writes an HKCU Run test value named `LogonLoomSelfTest` and removes it at the end. Run it from a regular terminal: registry writes are virtualized when it is started by an MSIX-packaged app.

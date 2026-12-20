@@ -9,6 +9,10 @@ use windows::core::{Interface, BSTR};
 
 pub const TRIGGER_BOOT: i32 = 8;
 pub const TRIGGER_LOGON: i32 = 9;
+pub const TRIGGER_DAILY: i32 = 2;
+pub const TRIGGER_WEEKLY: i32 = 3;
+pub const STATE_QUEUED: i32 = 2;
+pub const STATE_RUNNING: i32 = 4;
 
 pub fn com_init() {
     unsafe {
@@ -51,6 +55,8 @@ pub struct TaskInfo {
     pub author: String,
     /// (type, enabled, delay ISO-8601, user id)
     pub triggers: Vec<(i32, bool, String, String)>,
+    /// Repeats this often, in seconds (the shortest of its triggers).
+    pub every: Option<u32>,
     pub exec_actions: Vec<ExecAction>,
     pub other_actions: usize,
 }
@@ -183,6 +189,10 @@ pub fn read(t: &IRegisteredTask) -> TaskInfo {
                 let _ = tr.Type(&mut ty);
                 let mut en = VARIANT_BOOL::default();
                 let _ = tr.Enabled(&mut en);
+                if en.as_bool() && let Ok(rep) = tr.Repetition() {
+                    let s = parse_duration(&bstr_get(|b| rep.Interval(b))).map(|d| d.as_secs() as u32).filter(|s| *s > 0);
+                    info.every = [info.every, s].into_iter().flatten().min();
+                }
                 let (delay, user) = if let Ok(lt) = tr.cast::<ILogonTrigger>() {
                     (bstr_get(|b| lt.Delay(b)), bstr_get(|b| lt.UserId(b)))
                 } else if let Ok(bt) = tr.cast::<IBootTrigger>() {
@@ -284,6 +294,52 @@ pub fn find(path: &str) -> Option<TaskInfo> {
     get(path).ok().map(|t| read(&t))
 }
 
+/// Like `find`, but "could not tell" is an error and never "there is no such task".
+pub fn look_up(path: &str) -> Result<Option<TaskInfo>, String> {
+    match get(path) {
+        Ok(t) => Ok(Some(read(&t))),
+        // File or folder not found.
+        Err(e) if [0x8007_0002, 0x8007_0003].contains(&(e.code().0 as u32)) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// When a trigger of this type fires.
+pub fn trigger_text(ty: i32) -> String {
+    use crate::core::t;
+    match ty {
+        TRIGGER_LOGON => t("登录时", "at sign-in").into(),
+        TRIGGER_BOOT => t("开机时", "at startup").into(),
+        1 => t("一次", "once").into(),
+        TRIGGER_DAILY => t("每天", "daily").into(),
+        TRIGGER_WEEKLY => t("每周", "weekly").into(),
+        0 => t("事件", "event").into(),
+        6 => t("空闲时", "idle").into(),
+        7 => t("注册时", "on registration").into(),
+        11 => t("会话变化", "session change").into(),
+        x => format!("#{x}"),
+    }
+}
+
+/// When a task runs, in a few words.
+pub fn when_text(ti: &TaskInfo) -> String {
+    let mut v: Vec<String> = vec![];
+    for x in ti.triggers.iter().filter(|x| x.1) {
+        let s = trigger_text(x.0);
+        // "Once, then every 5 minutes" is how Windows says "every 5 minutes".
+        if !v.contains(&s) && !(x.0 == 1 && ti.every.is_some()) {
+            v.push(s);
+        }
+    }
+    if let Some(s) = ti.every {
+        v.push(match s {
+            s if s % 3600 == 0 => crate::tf!("每 {} 小时", "every {} h", s / 3600),
+            s => crate::tf!("每 {} 分钟", "every {} min", s.div_ceil(60)),
+        });
+    }
+    v.join(crate::core::t("、", ", "))
+}
+
 pub fn get_enabled(path: &str) -> windows::core::Result<bool> {
     unsafe { Ok(get(path)?.Enabled()?.as_bool()) }
 }
@@ -341,7 +397,7 @@ pub fn result_text(code: i32) -> String {
         0x41303 => crate::core::t("尚未运行", "Has not run yet").into(),
         0x41306 => crate::core::t("已终止", "Terminated").into(),
         0x8004131F => crate::core::t("已有实例正在运行", "An instance is already running").into(),
-        0x800710E0 => crate::core::t("操作员或管理员已拒绝请求", "Refused by an operator or administrator").into(),
+        0x800710E0 => crate::core::t("Windows 未启动此任务（已在运行，或不满足运行条件）", "Windows didn't start the task (already running, or its conditions aren't met)").into(),
         0xC000013A => crate::core::t("已通过 Ctrl+C 终止", "Ended by Ctrl+C").into(),
         0x80070002 => crate::core::t("找不到文件", "File not found").into(),
         0x80070005 => crate::core::t("拒绝访问", "Access denied").into(),
@@ -349,8 +405,10 @@ pub fn result_text(code: i32) -> String {
     }
 }
 
+/// Not a failure: what Task Scheduler itself says about a task that is ready, running, disabled, without
+/// triggers and so on (0x41306 between them is "terminated"), and "an instance is running already".
 pub fn is_failure(code: i32) -> bool {
-    !matches!(code as u32, 0 | 0x41300 | 0x41301 | 0x41303 | 0x41325 | 0x8004131F)
+    !matches!(code as u32, 0 | 0x41300..=0x41305 | 0x41307 | 0x41308 | 0x41325 | 0x8004131F)
 }
 
 /// Parse an ISO-8601 duration like PT30S, PT1M30S, P1D.

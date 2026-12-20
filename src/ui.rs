@@ -12,6 +12,7 @@ use crate::changes::{self, Action, Status};
 use crate::core::{self, paths, t, AppConfig};
 use crate::inventory::{FileState, Health, NativeState, ScanResult, SourceKind, StartupEntry, Tier};
 use crate::orchestrate::{self, Condition, Group, ItemState, ManagedConfig, ManagedItem, RunSummary, Target, TargetKind};
+use crate::scripts::{self, Report, Script, State};
 use crate::takeover;
 use crate::tf;
 use crate::update;
@@ -50,6 +51,7 @@ pub fn show_existing() -> bool {
 const GO: windows::core::PCWSTR = windows::core::w!("LogonLoom.Go");
 pub const GO_TIMELINE: usize = 1;
 pub const GO_UPDATE: usize = 2;
+pub const GO_SCRIPTS: usize = 3;
 
 /// From the tray: bring the open window to the front, at one of the places above (0 = as it is).
 pub fn show_existing_at(go: usize) -> bool {
@@ -295,6 +297,7 @@ const I_LOCK: char = '\u{E72E}';
 const I_SHIELD: char = '\u{EA18}';
 const I_UP: char = '\u{E74A}';
 const I_DOWN: char = '\u{E74B}';
+const I_SCRIPT: char = '\u{E756}';
 const I_UPDATE: char = '\u{E896}';
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1086,7 +1089,7 @@ fn open_location(e: &StartupEntry) {
 // ================================================================ app state
 
 #[derive(PartialEq, Clone, Copy)]
-enum Tab { Inventory, Managed, Timeline, History, Settings }
+enum Tab { Inventory, Managed, Timeline, Scripts, History, Settings }
 
 #[derive(PartialEq, Clone, Copy)]
 enum InvFilter { All, Problems, Managed }
@@ -1249,7 +1252,17 @@ struct App {
     toast_hover: bool,
     material: Option<bool>,
     play: Option<Play>,
+    scripts: Vec<Script>,
+    reports: HashMap<String, Report>,
+    scripts_rx: Option<Receiver<HashMap<String, Report>>>,
+    looked_at: f64,
+    script_ed: Option<ScriptEd>,
+    /// The script removed last, for "Undo".
+    removed: Option<Script>,
 }
+
+/// The undo of a removed script, beside those of changes to Windows.
+const UNDO_SCRIPT: &str = "script";
 
 impl App {
     fn new(ctx: &egui::Context, opt: Options) -> Self {
@@ -1260,6 +1273,7 @@ impl App {
         let tab = match opt.tab.as_deref() {
             Some("managed") => Tab::Managed,
             Some("timeline") => Tab::Timeline,
+            Some("scripts") => Tab::Scripts,
             Some("history") => Tab::History,
             Some("settings") => Tab::Settings,
             _ => Tab::Inventory,
@@ -1316,6 +1330,12 @@ impl App {
             toast_hover: false,
             material: None,
             play: opt.play.map(|p| Play::load(&p.0)),
+            scripts: vec![],
+            reports: HashMap::new(),
+            scripts_rx: None,
+            looked_at: 0.0,
+            script_ed: None,
+            removed: None,
         };
         // The scan of last time first; the real one replaces it within a second.
         let cached = std::fs::read_to_string(scan_cache()).ok().and_then(|s| serde_json::from_str::<ScanCache>(&s).ok());
@@ -1330,6 +1350,7 @@ impl App {
             let _ = update::Status::change(|s| s.updated_from.clear());
         }
         a.start_scan(ctx, false);
+        a.check_scripts(ctx);
         a
     }
 
@@ -1464,6 +1485,14 @@ impl App {
 
     /// Take one change back; the toast says which.
     fn undo(&mut self, ctx: &egui::Context, op: String) {
+        if op == UNDO_SCRIPT {
+            self.undo_stack.retain(|x| x != &op);
+            self.toasts.retain(|x| x.undo.as_ref() != Some(&op));
+            if let Some(s) = self.removed.take() {
+                self.put_script(ctx, s);
+            }
+            return;
+        }
         let Some(rec) = self.history.iter().find(|r| r.op_id == op).cloned() else {
             self.undo_stack.retain(|x| x != &op);
             return;
@@ -1647,6 +1676,7 @@ impl App {
                 Tab::Inventory => "inventory",
                 Tab::Managed => "managed",
                 Tab::Timeline => "timeline",
+                Tab::Scripts => "scripts",
                 Tab::History => "history",
                 Tab::Settings => "settings",
             };
@@ -1697,7 +1727,7 @@ impl App {
     fn update_window(&mut self, ctx: &egui::Context) {
         use std::sync::atomic::Ordering;
         // One dialog at a time: what is being edited comes first.
-        if !self.upd_open || self.editor.is_some() || self.take.is_some() || self.confirm.is_some() {
+        if !self.upd_open || self.editor.is_some() || self.script_ed.is_some() || self.take.is_some() || self.confirm.is_some() {
             return;
         }
         let Some(r) = self.upd.available().cloned() else {
@@ -1847,7 +1877,7 @@ impl App {
 
     /// A dialog or menu is open, and the page behind it gets no keys.
     fn covered(&self, ctx: &egui::Context) -> bool {
-        self.editor.is_some() || self.take.is_some() || self.confirm.is_some() || self.upd_open || egui::Popup::is_any_open(ctx)
+        self.editor.is_some() || self.script_ed.is_some() || self.take.is_some() || self.confirm.is_some() || self.upd_open || egui::Popup::is_any_open(ctx)
     }
 
     /// Nothing is being typed and nothing covers the page: single keys mean the list.
@@ -1869,7 +1899,7 @@ impl App {
         self.refresh_all(ctx, false);
     }
 
-    /// Ctrl+F search · F5 / Ctrl+R rescan · Ctrl+1..5 pages · Ctrl+Z undo · Esc closes what is open, then
+    /// Ctrl+F search · F5 / Ctrl+R rescan · Ctrl+1..6 pages · Ctrl+Z undo · Esc closes what is open, then
     /// clears the search.
     fn shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
@@ -1884,7 +1914,7 @@ impl App {
         if (hit(Modifiers::COMMAND, Key::R) || hit(Modifiers::NONE, Key::F5)) && self.scan_rx.is_none() {
             self.refresh_all(ctx, false);
         }
-        for (k, tab) in [(Key::Num1, Tab::Inventory), (Key::Num2, Tab::Managed), (Key::Num3, Tab::Timeline), (Key::Num4, Tab::History), (Key::Num5, Tab::Settings)] {
+        for (k, tab) in [(Key::Num1, Tab::Inventory), (Key::Num2, Tab::Managed), (Key::Num3, Tab::Timeline), (Key::Num4, Tab::Scripts), (Key::Num5, Tab::History), (Key::Num6, Tab::Settings)] {
             if hit(Modifiers::COMMAND, k) {
                 self.tab = tab;
             }
@@ -1951,9 +1981,11 @@ impl eframe::App for App {
                     self.tl_sel = None;
                 }
                 GO_UPDATE => self.upd_open = true,
+                GO_SCRIPTS => self.tab = Tab::Scripts,
                 _ => {}
             }
             self.reload();
+            self.check_scripts(&ctx);
             self.live_for = None;
             if self.scan_rx.is_none() && self.scanned_at.is_some_and(|s| s.elapsed().as_secs() > 60) {
                 self.start_scan(&ctx, false);
@@ -1983,6 +2015,10 @@ impl eframe::App for App {
         if let Some(Ok(m)) = self.live_rx.as_ref().map(|rx| rx.try_recv()) {
             self.live = m;
             self.live_rx = None;
+        }
+        if let Some(Ok(m)) = self.scripts_rx.as_ref().map(|rx| rx.try_recv()) {
+            self.reports = m;
+            self.scripts_rx = None;
         }
         if let Some(rx) = &self.scan_rx {
             let got = rx.try_recv();
@@ -2017,11 +2053,13 @@ impl eframe::App for App {
                 Tab::Inventory => self.inventory(ui, &ctx),
                 Tab::Managed => self.managed_tab(ui, &ctx),
                 Tab::Timeline => self.timeline(ui, &ctx),
+                Tab::Scripts => self.scripts_tab(ui, &ctx),
                 Tab::History => self.history_tab(ui, &ctx),
                 Tab::Settings => self.settings(ui, &ctx),
             }
         });
         self.editor_window(&ctx);
+        self.script_window(&ctx);
         self.take_window(&ctx);
         self.confirm_window(&ctx);
         self.update_window(&ctx);
@@ -2080,6 +2118,8 @@ impl App {
         let problems = self.problems();
         let managed_n = self.managed.items.len();
         let bad = self.bad_now();
+        let bad_s = self.bad_scripts();
+        let script_mark = bad_s.iter().max().map(|w| (bad_s.len().to_string(), script_tone(*w)));
         let mut to_logon = false;
         let logon = self.last_logon().filter(|r| managed_n > 0 && !r.last.is_empty()).map(|r| {
             let at = r.base_at.map(|b| if b.date_naive() == chrono::Local::now().date_naive() { tf!("上次登录：今天 {}", "Last sign-in: today {}", b.format("%H:%M")) } else { tf!("上次登录：{}", "Last sign-in: {}", b.format("%m-%d %H:%M")) }).unwrap_or_default();
@@ -2124,6 +2164,7 @@ impl App {
                 (Tab::Inventory, I_LIST, t("启动应用", "Startup apps"), (problems > 0).then(|| (problems.to_string(), Tone::Yellow))),
                 (Tab::Managed, I_FLOW, t("启动计划", "Startup plan"), (managed_n > 0).then(|| (managed_n.to_string(), Tone::Gray))),
                 (Tab::Timeline, I_CLOCK, t("启动时间线", "Timeline"), (bad > 0).then(|| (bad.to_string(), Tone::Red))),
+                (Tab::Scripts, I_SCRIPT, t("我的脚本", "My scripts"), script_mark),
                 (Tab::History, I_HISTORY, t("更改历史记录", "Change history"), None),
                 (Tab::Settings, I_SETTINGS, t("设置", "Settings"), task_mark),
             ];
@@ -4341,6 +4382,506 @@ impl App {
 
 // ================================================================ settings
 
+// ================================================================ my scripts
+
+#[derive(Clone, Copy, PartialEq)]
+enum SAct { Run, Edit, Log, Folder, Goto, Remove }
+
+struct ScriptEd {
+    s: Script,
+    orig: Script,
+    is_new: bool,
+    errors: Vec<String>,
+    leaving: bool,
+}
+
+fn script_tone(s: State) -> Tone {
+    match s {
+        State::Ok | State::Up => Tone::Green,
+        State::Running => Tone::Info,
+        State::Stale | State::Off => Tone::Yellow,
+        State::Stopped | State::Failed | State::Gone => Tone::Red,
+        State::Unknown | State::Never => Tone::Gray,
+    }
+}
+
+/// "14:32", "yesterday 14:32", "12-18 14:32".
+fn day_time(d: chrono::DateTime<chrono::Local>) -> String {
+    match (chrono::Local::now().date_naive() - d.date_naive()).num_days() {
+        0 => tf!("今天 {}", "today {}", d.format("%H:%M")),
+        1 => tf!("昨天 {}", "yesterday {}", d.format("%H:%M")),
+        _ => d.format("%m-%d %H:%M").to_string(),
+    }
+}
+
+fn show_in_folder(p: &str) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", core::expand_env(p))).spawn();
+}
+
+/// Open a log in the editor the user has chosen for it, else Notepad.
+fn open_file(p: &str) {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    // A log that ends in .ps1 or the like must not be run.
+    let p = core::expand_env(p);
+    let text = ["log", "txt", "jsonl", "json", "csv", "md"].iter().any(|e| p.to_lowercase().ends_with(&format!(".{e}")));
+    let w = core::wide(&p);
+    let ok = text && unsafe { ShellExecuteW(None, windows::core::w!("open"), windows::core::PCWSTR(w.as_ptr()), None, None, SW_SHOWNORMAL) }.0 as usize > 32;
+    if !ok {
+        let _ = std::process::Command::new(core::system_dir().join("notepad.exe")).arg(&p).spawn();
+    }
+}
+
+/// Windows' own "Open" dialog. None = cancelled.
+fn pick_file(title: &str) -> Option<String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let _ = d.SetOptions(FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+        let w = core::wide(title);
+        let _ = d.SetTitle(windows::core::PCWSTR(w.as_ptr()));
+        let h = WINDOW.load(std::sync::atomic::Ordering::Relaxed);
+        d.Show((h != 0).then_some(HWND(h as _))).ok()?;
+        let p = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as _));
+        s
+    }
+}
+
+impl App {
+    /// Look at all scripts off the UI thread.
+    fn check_scripts(&mut self, ctx: &egui::Context) {
+        self.scripts = scripts::Config::load().scripts;
+        self.looked_at = ctx.input(|i| i.time);
+        if self.scripts_rx.is_some() {
+            return;
+        }
+        // Pictures and played scripts show made-up ones.
+        if self.play.is_some() && core::test_dir().is_none() {
+            self.reports = core::load_json(&paths::root().join("demo-reports.json"));
+            return;
+        }
+        let (list, c) = (self.scripts.clone(), ctx.clone());
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            crate::tasks::com_init();
+            let notes = scripts::Notes::load();
+            let _ = tx.send(list.iter().map(|s| (s.id.clone(), scripts::look(s, &notes))).collect());
+            c.request_repaint();
+        });
+        self.scripts_rx = Some(rx);
+    }
+
+    fn bad_scripts(&self) -> Vec<State> {
+        self.scripts.iter().filter_map(|s| self.reports.get(&s.id)).map(|r| r.state).filter(|s| s.is_bad()).collect()
+    }
+
+    fn scripts_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // While somebody looks, the page keeps itself up to date.
+        let now = ctx.input(|i| i.time);
+        if self.focused && now - self.looked_at > 10.0 {
+            self.check_scripts(ctx);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(10));
+        let (mut add, mut custom): (Option<String>, bool) = (None, false);
+        let have: HashSet<String> = self.scripts.iter().map(|s| s.task.to_lowercase()).collect();
+        // Those that run a script first: they are what this page is for.
+        let mut tasks: Vec<(&str, &str, bool)> = self.scan.iter().flat_map(|s| &s.entries).filter(|e| e.kind == SourceKind::Task && e.tier != Tier::Windows && e.id != crate::inventory::SELF_TASK_ID && !have.contains(&e.location.to_lowercase())).map(|e| (e.location.as_str(), e.name.as_str(), scripts::looks_like_script(&e.raw_command))).collect();
+        tasks.sort_by_key(|x| (!x.2, x.1.to_lowercase()));
+        page_header(ui, t("我的脚本", "My scripts"), |ui| {
+            menu_button(ui, Feel::Chevron, opens(ico_txt(I_ADD, t("添加", "Add"), 13.0, FontFamily::Proportional, TEXT())), |ui| {
+                ui.set_min_width(300.0);
+                egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                    for (script, title) in [(true, t("运行脚本的计划任务", "Scheduled tasks that run a script")), (false, t("其他计划任务", "Other scheduled tasks"))] {
+                        let list: Vec<_> = tasks.iter().filter(|x| x.2 == script).collect();
+                        if list.is_empty() {
+                            continue;
+                        }
+                        ui.label(txt(title, 12.0, TEXT3()));
+                        for (path, name, _) in list {
+                            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(280.0), 28.0), Sense::click());
+                            if resp.hovered() || resp.has_focus() {
+                                ui.painter().rect_filled(r, 6, HOVER());
+                            }
+                            ui.painter().text(r.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, short(crate::tasks::short_name(name), 36), FontId::new(13.0, FontFamily::Proportional), TEXT());
+                            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(*path).clicked() {
+                                add = Some((*path).to_string());
+                                ui.close();
+                            }
+                        }
+                        ui.add_space(6.0);
+                    }
+                    if tasks.is_empty() {
+                        ui.label(txt(t("没有可添加的计划任务", "No scheduled tasks to add"), 12.0, TEXT3()));
+                    }
+                });
+                ui.separator();
+                if ui.add(egui::Button::new(t("脚本或日志文件…", "Script or log file…")).frame_when_inactive(false)).clicked() {
+                    custom = true;
+                    ui.close();
+                }
+            });
+        });
+        if custom {
+            self.script_ed = Some(ScriptEd { s: Script::default(), orig: Script::default(), is_new: true, errors: vec![], leaving: false });
+        }
+        if let Some(path) = add {
+            self.add_script(ctx, path);
+        }
+        if self.scripts.is_empty() {
+            ui.add_space(ui.available_height() * 0.28);
+            ui.vertical_centered(|ui| {
+                ui.label(sbt(t("在一处查看你的脚本", "See your scripts in one place"), 15.0, TEXT()));
+                ui.add_space(4.0);
+                ui.label(txt(t("添加由计划任务或其他方式运行的脚本。当脚本丢失、停止、失败或长时间未成功运行时，LogonLoom 会通知你。", "Add scripts that run from a scheduled task or any other way. LogonLoom notifies you when one goes missing, stops, fails or hasn't succeeded for a long time."), 13.0, TEXT2()));
+            });
+            return;
+        }
+        let mut act: Option<(String, SAct)> = None;
+        // Trouble first, then by name.
+        let mut order: Vec<&Script> = self.scripts.iter().collect();
+        order.sort_by_key(|s| (!self.reports.get(&s.id).is_some_and(|r| r.state.is_bad()), s.name.to_lowercase()));
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            card().show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (k, s) in order.into_iter().enumerate() {
+                    if k > 0 {
+                        let r = ui.available_rect_before_wrap();
+                        ui.painter().hline(egui::Rangef::new(r.left() + 16.0, r.right()), r.top(), Stroke::new(1.0, BORDER()));
+                    }
+                    let r = self.reports.get(&s.id);
+                    // The row itself senses clicks, underneath its buttons.
+                    let shown = ui.scope_builder(UiBuilder::new().id_salt(&s.id).sense(Sense::click()), |ui| {
+                        if ui.response().hovered() || ui.rect_contains_pointer(ui.response().rect) {
+                            ui.painter().rect_filled(ui.response().rect.shrink(4.0), 6, HOVER());
+                        }
+                        Frame::new().inner_margin(Margin { left: 16, right: 10, top: 10, bottom: 12 }).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            script_row(ui, s, r, &mut act);
+                        });
+                    })
+                    .response;
+                    shown.context_menu(|ui| {
+                        if let Some(a) = script_menu(ui, s, r) {
+                            act = Some((s.id.clone(), a));
+                        }
+                    });
+                    if shown.double_clicked() {
+                        act = Some((s.id.clone(), SAct::Edit));
+                    }
+                }
+            });
+        });
+        if let Some((id, a)) = act {
+            self.script_action(ctx, &id, a);
+        }
+    }
+
+    fn add_script(&mut self, ctx: &egui::Context, path: String) {
+        if self.play.is_some() && core::test_dir().is_none() {
+            let s = Script { name: path.trim_start_matches('\\').into(), task: path, max_age_minutes: 60, ..Default::default() };
+            self.script_ed = Some(ScriptEd { orig: s.clone(), s, is_new: true, errors: vec![], leaving: false });
+            return;
+        }
+        self.work(ctx, t("正在读取计划任务…", "Reading the scheduled task…").into(), false, move || crate::tasks::look_up(&path), |a, ctx, r| match r {
+            Ok(Some(ti)) => {
+                let s = scripts::from_task(&ti);
+                a.script_ed = Some(ScriptEd { orig: s.clone(), s, is_new: true, errors: vec![], leaving: false });
+            }
+            Ok(None) => a.after_change(ctx, t("此计划任务已不存在。", "This scheduled task doesn't exist any more.").into(), Tone::Red, None),
+            Err(e) => a.toast(ctx, tf!("无法读取计划任务。{}", "Couldn't read the scheduled task. {}", e), Tone::Red, None),
+        });
+    }
+
+    fn script_action(&mut self, ctx: &egui::Context, id: &str, a: SAct) {
+        let Some(s) = self.scripts.iter().find(|s| s.id == id).cloned() else { return };
+        let acts = self.acts();
+        match a {
+            SAct::Edit => self.script_ed = Some(ScriptEd { orig: s.clone(), s, is_new: false, errors: vec![], leaving: false }),
+            SAct::Goto => {
+                self.filter.clear();
+                self.inv_filter = InvFilter::All;
+                self.hide_services = false;
+                self.selected = self.scan.as_ref().and_then(|x| x.entries.iter().find(|e| e.kind == SourceKind::Task && e.location.eq_ignore_ascii_case(&s.task))).map(|e| e.id.clone());
+                self.scroll_sel = true;
+                self.tab = Tab::Inventory;
+            }
+            SAct::Remove => {
+                let r = scripts::Config::update(|c| c.scripts.retain(|x| x.id != s.id));
+                let ok = r.is_ok();
+                self.scripts_saved(ctx, r);
+                if ok {
+                    self.removed = Some(s.clone());
+                    self.undo_stack.retain(|x| x != UNDO_SCRIPT);
+                    self.undo_stack.push(UNDO_SCRIPT.into());
+                    self.toast(ctx, tf!("已移除“{}”。脚本本身没有更改。", "“{}” was removed. The script itself wasn't changed.", s.name), Tone::Green, Some(UNDO_SCRIPT.into()));
+                }
+            }
+            _ if !acts => {}
+            SAct::Log => open_file(&s.log),
+            SAct::Folder => {
+                if let Some(f) = self.reports.get(id).map(|r| r.file.clone()).filter(|f| !f.is_empty()) {
+                    show_in_folder(&f);
+                }
+            }
+            SAct::Run => {
+                let name = s.name.clone();
+                self.work(ctx, t("正在运行脚本…", "Running the script…").into(), true, move || crate::tasks::run_safely(&s.task), move |a, ctx, r| {
+                    match r {
+                        Ok(()) => a.toast(ctx, tf!("已开始运行“{}”。", "“{}” is running.", name), Tone::Green, None),
+                        Err(e) => a.toast(ctx, e, Tone::Red, None),
+                    }
+                    a.check_scripts(ctx);
+                });
+            }
+        }
+    }
+
+    fn scripts_saved(&mut self, ctx: &egui::Context, r: Result<scripts::Config, String>) {
+        if let Err(e) = r {
+            self.toast(ctx, tf!("无法保存更改。{}", "Couldn't save changes. {}", e), Tone::Red, None);
+        }
+        // A look that is still going on is about the old list.
+        self.scripts_rx = None;
+        self.check_scripts(ctx);
+    }
+
+    fn script_window(&mut self, ctx: &egui::Context) {
+        let Some(ed) = self.script_ed.as_mut() else { return };
+        let mut save = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+        let (mut cancel, mut pick) = (false, None);
+        // An id for each form: a dialog keeps the height it had.
+        let resp = dialog(if ed.s.task.is_empty() { "script-file" } else { "script-task" }, ctx, 600.0, |ui| {
+            ui.label(sbt(if ed.is_new { t("添加脚本", "Add script").to_string() } else { tf!("编辑“{}”", "Edit “{}”", ed.orig.name) }, 17.0, TEXT()));
+            ui.add_space(8.0);
+            const LW: f32 = 104.0;
+            let path_row = |ui: &mut egui::Ui, label: &str, v: &mut String, hint: &str, what: bool, pick: &mut Option<bool>| {
+                form_row(ui, LW, label, |ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(ui, t("浏览…", "Browse…")).clicked() {
+                            *pick = Some(what);
+                        }
+                        field(ui, egui::TextEdit::singleline(v).hint_text(hint).margin(FIELD_IN).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+                    });
+                });
+            };
+            let task = !ed.s.task.is_empty();
+            form_row(ui, LW, t("名称", "Name"), |ui| {
+                field(ui, egui::TextEdit::singleline(&mut ed.s.name).margin(FIELD_IN).desired_width(f32::INFINITY));
+            });
+            if task {
+                form_row(ui, LW, t("计划任务", "Scheduled task"), |ui| {
+                    ui.add(egui::Label::new(txt(&ed.s.task, 13.0, TEXT())).truncate());
+                });
+            } else {
+                path_row(ui, t("脚本文件", "Script file"), &mut ed.s.file, t("可选", "Optional"), true, &mut pick);
+            }
+            path_row(ui, t("日志文件", "Log file"), &mut ed.s.log, if task { t("可选", "Optional") } else { t("用于判断脚本是否成功运行", "Tells whether the script succeeded") }, false, &mut pick);
+            if !ed.s.log.trim().is_empty() {
+                form_row(ui, LW, t("错误字样", "Error words"), |ui| {
+                    field(ui, egui::TextEdit::singleline(&mut ed.s.words).margin(FIELD_IN).desired_width(f32::INFINITY)).on_hover_text(t("日志最后一行包含其中任一字样时视为失败。用逗号分隔。", "The script counts as failed when the last line of the log has one of these. Separate with commas."));
+                });
+            }
+            form_row(ui, LW, t("时限", "Overdue after"), |ui| {
+                let s = &mut ed.s;
+                feel(ui, Feel::Chevron, |ui| egui::ComboBox::from_id_salt("age").icon(combo_arrow).width(140.0).selected_text(scripts::age_text(s.max_age_minutes)).show_ui(ui, |ui| {
+                    for a in scripts::AGES {
+                        ui.selectable_value(&mut s.max_age_minutes, a, scripts::age_text(a));
+                    }
+                }).response);
+                ui.label(txt(t("超过此时间没有成功运行时视为有问题", "without a successful run"), 12.0, TEXT3()));
+            });
+            if task {
+                form_row(ui, LW, t("运行方式", "Runs"), |ui| {
+                    ed.s.resident ^= check(ui, t("应保持运行，停止时视为有问题", "All the time. Stopping counts as a problem"), ed.s.resident).clicked();
+                });
+            }
+            form_row(ui, LW, t("通知", "Notifications"), |ui| {
+                ed.s.notify ^= check(ui, t("脚本丢失、停止、失败或超过时限时通知我", "Notify me when it goes missing, stops, fails or is overdue"), ed.s.notify).clicked();
+            });
+            for e in &ed.errors {
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(txt(e, 12.0, DANGER())).wrap());
+            }
+            ui.add_space(16.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if primary_button(ui, if ed.is_new { t("添加", "Add") } else { t("保存", "Save") }).on_hover_text("Ctrl+S").clicked() {
+                    save = true;
+                }
+                if button(ui, if ed.leaving { t("放弃更改", "Discard changes") } else { t("取消", "Cancel") }).clicked() {
+                    cancel = true;
+                }
+                if ed.leaving {
+                    ui.label(txt(t("有未保存的更改", "You have unsaved changes"), 12.0, WARNING()));
+                }
+            });
+        });
+        if save {
+            self.save_script(ctx);
+        } else if cancel {
+            self.script_ed = None;
+        } else if resp.should_close() {
+            if ed.s != ed.orig {
+                ed.leaving = true;
+            } else {
+                self.script_ed = None;
+            }
+        }
+        if let Some(script) = pick.filter(|_| self.acts()) {
+            let title = if script { t("选择脚本文件", "Choose a script file") } else { t("选择日志文件", "Choose a log file") };
+            // Its own thread: the dialog wants an apartment of its own.
+            let pick = move || std::thread::spawn(move || pick_file(title)).join().ok().flatten();
+            self.work(ctx, t("正在选择文件…", "Choosing a file…").into(), false, pick, move |a, _, p| {
+                if let (Some(ed), Some(p)) = (a.script_ed.as_mut(), p) {
+                    if script {
+                        if ed.s.name.trim().is_empty() {
+                            ed.s.name = std::path::Path::new(&p).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+                        }
+                        ed.s.file = p;
+                    } else {
+                        ed.s.log = p;
+                    }
+                }
+            });
+        }
+    }
+
+    fn save_script(&mut self, ctx: &egui::Context) {
+        let Some(ed) = self.script_ed.as_mut() else { return };
+        let mut s = ed.s.clone();
+        for v in [&mut s.name, &mut s.file, &mut s.log] {
+            *v = v.trim().trim_matches('"').trim().to_string();
+        }
+        ed.errors.clear();
+        if s.name.is_empty() {
+            ed.errors.push(t("请输入名称。", "Enter a name.").into());
+        }
+        if s.task.is_empty() && s.file.is_empty() && s.log.is_empty() {
+            ed.errors.push(t("请指定脚本文件或日志文件。", "Choose a script file or a log file.").into());
+        }
+        if s.task.is_empty() && s.log.is_empty() && s.max_age_minutes > 0 {
+            ed.errors.push(t("需要日志文件才能判断上次成功运行的时间。", "A log file is needed to tell when the script last succeeded.").into());
+        }
+        // What was never there cannot go missing. (Unchanged paths may well be gone: that is what the row says.)
+        for (p, was) in [(&s.file, &ed.orig.file), (&s.log, &ed.orig.log)] {
+            if !p.is_empty() && (ed.is_new || p != was) && scripts::there(p) != Some(true) {
+                ed.errors.push(tf!("找不到文件：{}", "File not found: {}", p));
+            }
+        }
+        if !ed.errors.is_empty() {
+            return;
+        }
+        if s.id.is_empty() {
+            s.id = core::new_id();
+        }
+        s.added.get_or_insert_with(chrono::Local::now);
+        self.put_script(ctx, s);
+        self.script_ed = None;
+    }
+
+    /// Add it, or replace the one with its id.
+    fn put_script(&mut self, ctx: &egui::Context, s: Script) {
+        let r = scripts::Config::update(|c| match c.scripts.iter_mut().find(|x| x.id == s.id) {
+            Some(x) => *x = s,
+            None => c.scripts.push(s),
+        });
+        self.scripts_saved(ctx, r);
+    }
+}
+
+fn script_row(ui: &mut egui::Ui, s: &Script, r: Option<&Report>, act: &mut Option<(String, SAct)>) {
+    let mut hit = |a: SAct| *act = Some((s.id.clone(), a));
+    ui.spacing_mut().item_spacing.y = 3.0;
+    ui.horizontal(|ui| {
+        ui.set_min_height(28.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            more_menu(ui, TEXT2(), |ui| {
+                if let Some(a) = script_menu(ui, s, r) {
+                    hit(a);
+                }
+            });
+            if button(ui, t("编辑", "Edit")).clicked() {
+                hit(SAct::Edit);
+            }
+            if !s.log.is_empty() && button(ui, t("查看日志", "View log")).clicked() {
+                hit(SAct::Log);
+            }
+            if !s.task.is_empty() {
+                ui.add_enabled_ui(can_run(r), |ui| {
+                    if icon_button(ui, I_PLAY, t("立即运行", "Run now")).clicked() {
+                        hit(SAct::Run);
+                    }
+                });
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(sbt(&s.name, 14.0, TEXT())).truncate());
+                if let Some(r) = r {
+                    ui.add_space(4.0);
+                    status(ui, r.state.label(), script_tone(r.state));
+                }
+            });
+        });
+    });
+    let Some(r) = r else { return };
+    for l in r.detail.lines() {
+        ui.add(egui::Label::new(txt(l, 12.0, match script_tone(r.state) {
+            Tone::Red => DANGER(),
+            Tone::Yellow => WARNING(),
+            _ => TEXT2(),
+        })).truncate()).on_hover_text(l);
+    }
+    let mut parts = vec![];
+    if !s.task.is_empty() {
+        parts.push(if r.when.is_empty() { t("计划任务", "Scheduled task").to_string() } else { tf!("计划任务：{}", "Scheduled task: {}", r.when) });
+    }
+    if let Some(d) = r.last_ok.filter(|_| r.state != State::Up) {
+        parts.push(tf!("上次成功：{}", "Last success: {}", day_time(d)));
+    }
+    if s.resident && !s.task.is_empty() {
+        parts.push(t("应保持运行", "Meant to keep running").into());
+    }
+    if s.max_age_minutes > 0 {
+        parts.push(tf!("时限：{}", "Overdue after {}", scripts::age_text(s.max_age_minutes)));
+    }
+    if !s.notify {
+        parts.push(t("不通知", "No notifications").into());
+    }
+    ui.add(egui::Label::new(txt(parts.join(" · "), 12.0, TEXT3())).truncate());
+}
+
+fn can_run(r: Option<&Report>) -> bool {
+    r.is_some_and(|r| !r.running && !matches!(r.state, State::Off | State::Gone | State::Unknown))
+}
+
+fn script_menu(ui: &mut egui::Ui, s: &Script, r: Option<&Report>) -> Option<SAct> {
+    let mut out = None;
+    let mut item = |ui: &mut egui::Ui, on: bool, text: &str, a: SAct| {
+        if ui.add_enabled(on, egui::Button::new(text).frame_when_inactive(false)).clicked() {
+            out = Some(a);
+            ui.close();
+        }
+    };
+    ui.set_min_width(190.0);
+    if !s.task.is_empty() {
+        item(ui, can_run(r), t("立即运行", "Run now"), SAct::Run);
+    }
+    item(ui, true, t("编辑…", "Edit…"), SAct::Edit);
+    ui.separator();
+    item(ui, !s.log.is_empty(), t("查看日志", "View log"), SAct::Log);
+    item(ui, r.is_some_and(|r| !r.file.is_empty()), t("打开文件位置", "Open file location"), SAct::Folder);
+    if !s.task.is_empty() {
+        item(ui, true, t("在“启动应用”中查看", "View in Startup apps"), SAct::Goto);
+    }
+    ui.separator();
+    item(ui, true, t("从列表中移除", "Remove from list"), SAct::Remove);
+    out
+}
+
 fn setting_row(ui: &mut egui::Ui, title: &str, desc: &str, right: impl FnOnce(&mut egui::Ui)) {
     let mono = desc.get(1..3) == Some(":\\");
     Frame::new().inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
@@ -4677,7 +5218,7 @@ struct Shot {
     waiting: bool,
 }
 
-const SHOT_TABS: [(Tab, &str); 5] = [(Tab::Inventory, "1-inventory"), (Tab::Managed, "2-orchestration"), (Tab::Timeline, "3-timeline"), (Tab::History, "4-history"), (Tab::Settings, "5-settings")];
+const SHOT_TABS: [(Tab, &str); 6] = [(Tab::Inventory, "1-inventory"), (Tab::Managed, "2-orchestration"), (Tab::Timeline, "3-timeline"), (Tab::History, "4-history"), (Tab::Settings, "5-settings"), (Tab::Scripts, "6-scripts")];
 
 impl App {
     fn shot_step(&mut self, ctx: &egui::Context) {

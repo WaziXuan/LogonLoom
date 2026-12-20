@@ -234,6 +234,7 @@ fn open_window(go: usize) {
     match go {
         crate::ui::GO_TIMELINE => _ = c.arg("--tab=timeline"),
         crate::ui::GO_UPDATE => _ = c.arg("--tab=update"),
+        crate::ui::GO_SCRIPTS => _ = c.arg("--tab=scripts"),
         _ => {}
     }
     if let Err(e) = c.creation_flags(0x0800_0000).spawn() {
@@ -295,6 +296,7 @@ pub fn run(autostart: bool) -> i32 {
     }
 
     std::thread::spawn(monitor);
+    std::thread::spawn(|| crate::scripts::watch(|title, text| notify_at(title, text, crate::ui::GO_SCRIPTS)));
     std::thread::spawn(|| {
         crate::update::clean_up();
         if let Some(v) = crate::update::take_quiet() {

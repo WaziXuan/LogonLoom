@@ -88,6 +88,20 @@ function New-DemoRoot([bool]$En) {
                 $_
             } }) 'managed.json'
 
+    function Script($id, $name, $task, $log = '', $age = 0, [switch]$Resident) { [ordered]@{ id = $id; name = $name; task = $task; file = ''; log = $log; words = 'error, failed'; max_age_minutes = $age; resident = [bool]$Resident; notify = $true } }
+    Save ([ordered]@{ schema_version = 1; scripts = @(
+            (Script s1 (L '笔记同步' 'Notes sync') '\Notes Sync' 'C:\Scripts\notes-sync.log' 60)
+            (Script s2 (L '照片备份' 'Photo backup') '\Backup Script' 'C:\Scripts\backup.log' 4320)
+            (Script s3 (L '窗口布局助手' 'Window layout helper') '\Window Layout' -Resident)
+            (Script s4 (L '下载文件夹整理' 'Downloads tidy-up') '\Tidy Downloads' '' 4320)) }) 'scripts.json'
+    function Report($state, $detail, $when, $ok) { [ordered]@{ state = $state; detail = $detail; when = $when; last_ok = $(if ($ok) { $ok.ToString('o') } else { $null }); file = 'C:\Scripts\x.ps1'; running = $state -eq 'Up' } }
+    $noon = (Get-Date).Date
+    Save ([ordered]@{
+            s1 = Report Ok '' (L '登录时、每 5 分钟' 'at sign-in, every 5 min') $noon.AddHours(0.4)
+            s2 = Report Ok '' (L '每天' 'daily') $noon.AddHours(-2.5)
+            s3 = Report Up '' (L '登录时' 'at sign-in') $null
+            s4 = Report Gone (L '找不到文件：C:\Scripts\tidy-downloads.ps1' 'File not found: C:\Scripts\tidy-downloads.ps1') (L '每天' 'daily') $noon.AddHours(-26) }) 'demo-reports.json'
+
     $base = (Get-Date).Date.AddHours(8); $run = $base.ToString('yyyyMMdd-HHmmss') + '-demo'
     function Ev($id, $name, $at, $state, $detail = '', $id2 = $null) { [ordered]@{ run_id = $run; item_id = $id; item_name = $name; at = $base.AddSeconds($at).ToString('o'); offset = $at; state = $state; detail = $detail; pid = $id2 } }
     $events = @(
@@ -116,5 +130,6 @@ foreach ($lang in 'en', 'zh') {
     Save-Window $root inventory light "apps-$lang.png"
     Save-Window $root managed light "plan-$lang.png"
     Save-Window $root timeline dark "timeline-$lang.png"
+    Save-Window $root scripts light "scripts-$lang.png"
     Remove-Item $root -Recurse -Force
 }

@@ -520,27 +520,18 @@ fn scan_tasks(r: &mut ScanResult) {
             e.take_block = block.unwrap_or_default().into();
         }
         let trig: Vec<String> = ti.triggers.iter().map(|(ty, en, delay, _)| {
-            let n = match *ty {
-                tasks::TRIGGER_LOGON => t("登录时", "at logon").to_string(),
-                tasks::TRIGGER_BOOT => t("开机时", "at boot").to_string(),
-                1 => t("一次", "once").into(),
-                2 => t("每天", "daily").into(),
-                3 => t("每周", "weekly").into(),
-                0 => t("事件", "event").into(),
-                6 => t("空闲时", "idle").into(),
-                7 => t("注册时", "on registration").into(),
-                11 => t("会话变化", "session change").into(),
-                x => format!("#{x}"),
-            };
+            let n = tasks::trigger_text(*ty);
             format!("{n}{}{}", if delay.is_empty() { String::new() } else { format!(" +{delay}") }, if *en { "" } else { t("（已禁用）", "(disabled)") })
         }).collect();
+        // While it runs, the last result is an old one, or that of a second start that Windows refused.
+        let running = ti.state == tasks::STATE_RUNNING;
         e.extra = format!("{}{}", trig.join(", "), if ti.highest { t("；最高权限", "; highest privileges") } else { "" });
         e.extra.push_str(&match ti.last_run {
-            Some(lr) => tf!("；上次 {} {}", "; last {} {}", lr.format("%m-%d %H:%M:%S"), tasks::result_text(ti.last_result)),
+            Some(lr) => tf!("；上次 {} {}", "; last {} {}", lr.format("%m-%d %H:%M:%S"), tasks::result_text(if running { 0x41301 } else { ti.last_result })),
             None => t("；从未运行", "; never run").to_string(),
         });
         // Health.
-        if ti.enabled && ti.last_run.is_some() && tasks::is_failure(ti.last_result) {
+        if ti.enabled && !running && ti.last_run.is_some() && tasks::is_failure(ti.last_result) {
             e.warn(Health::Error, tf!("上次运行失败：{}", "Last run failed: {}", tasks::result_text(ti.last_result)));
         }
         if ti.enabled && startupish {

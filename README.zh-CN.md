@@ -14,6 +14,9 @@ Windows 自启管理 + 登录启动编排，单个 exe，Rust 编写。
   - 启动前的等待条件和启动后的就绪条件，比如 `tcp 127.0.0.1:2048`、`url … proxy=… expect=204`。
   
   脚本启动时不弹窗口，已在运行的程序会被跳过，每次启动都记录在时间线里。
+- **我的脚本**：在一处查看自己的脚本，不管它由计划任务运行，还是由其他会留下日志的方式运行。脚本、任务或日志丢失，脚本停止、失败、被禁用，或超过设定时间没有成功运行时，LogonLoom 会通知一次。它不修改脚本，也不代为安排运行时间。
+
+  ![我的脚本](docs/images/scripts-zh.png)
 - **托盘常驻**：只用 Win32 和极少的内存，会监控新出现的自启项，还能自动禁用应用自己重新打开的启动项。管理窗口是单独的进程，按需打开，关掉就退出。
 - **应用内更新**：每天向 GitHub 查询一次新版本（可关闭），显示新增内容；你点了才下载，核对 SHA-256 后替换并自动重启。也可以在设置里打开“自动安装更新”（默认关闭），以后不再询问；新版本无法启动时自动换回旧版本。
 
@@ -43,6 +46,14 @@ logonloom --launch-managed [名字...]
 logonloom --take <entry id> [--group High] [--delay N] [--direct] [--ready "<条件>"]... [--reclaim]
 logonloom --install-task | --uninstall-task
 logonloom --selftest [pure|orchestrate|system]
+```
+
+脚本状态的判断规则和通知时机用 [Z3](https://github.com/Z3Prover/z3) 做了证明，并与程序本身逐项核对：
+
+```powershell
+pip install z3-solver
+logonloom --selftest table > table.txt
+python proofs/scripts.py table.txt
 ```
 
 `--selftest system` 只会写名为 `LogonLoomSelfTest` 的 HKCU Run 测试值，结束后会清理掉。请在普通终端里运行；由 MSIX 打包的应用启动时，注册表写入会被虚拟化。

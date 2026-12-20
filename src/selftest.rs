@@ -33,6 +33,11 @@ impl T {
 }
 
 pub fn run(which: Option<&str>) -> i32 {
+    // For proofs/scripts.py.
+    if which == Some("table") {
+        crate::scripts::print_table();
+        return 0;
+    }
     let tmp = std::env::temp_dir().join(format!("LogonLoom-selftest-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp);
     paths::set_root(tmp.clone());

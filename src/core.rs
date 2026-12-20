@@ -67,6 +67,8 @@ pub mod paths {
     }
     pub fn config() -> PathBuf { root().join("config.json") }
     pub fn managed() -> PathBuf { root().join("managed.json") }
+    pub fn scripts() -> PathBuf { root().join("scripts.json") }
+    pub fn scripts_state() -> PathBuf { root().join("scripts-state.json") }
     pub fn baseline() -> PathBuf { root().join("baseline.json") }
     pub fn history_dir() -> PathBuf { root().join("history") }
     pub fn sessions_dir() -> PathBuf { root().join("sessions") }
