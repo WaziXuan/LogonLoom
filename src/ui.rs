@@ -704,20 +704,46 @@ fn press(ui: &mut egui::Ui, b: egui::Button) -> egui::Response {
     feel(ui, Feel::Button, |ui| ui.add(b)).0
 }
 
-/// Where the two edges are now. With `stretch` it moves like the bar in Windows' own navigation (the curves are
-/// WinUI's): a third of the time for the edge in front, which starts slowly, then the one behind catches up.
+/// How much longer than at rest a stretching bar gets at most. WinUI's own reaches all the way from the old place
+/// to the new one, which is too long in a tall list.
+const STRETCH: f32 = 24.0;
+
+impl Glide {
+    /// Where the edges are after `k` (0 to 1) of the way. With `stretch` it moves like the bar in Windows' own
+    /// navigation (the curves are WinUI's): a third of the time for the edge in front, which starts slowly, then
+    /// the one behind catches up. On a long way both stay near their middle.
+    fn at(&self, k: f32, stretch: bool) -> [f32; 2] {
+        if k >= 1.0 {
+            return self.to;
+        }
+        let (front, back) = if stretch {
+            let (front, back) = (bezier([0.9, 0.1, 1.0, 0.2], (k * 3.0).min(1.0)), bezier([0.1, 0.9, 0.2, 1.0], ((k * 3.0 - 1.0) / 2.0).max(0.0)));
+            let way = (self.to[0] - self.from[0]).abs().max((self.to[1] - self.from[1]).abs());
+            let (middle, half) = ((front + back) / 2.0, (front - back) / 2.0 * STRETCH / way.max(STRETCH));
+            (middle + half, middle - half)
+        } else {
+            let ease = 1.0 - (1.0 - k).powi(3);
+            (ease, ease)
+        };
+        let down = self.to[0] > self.from[0];
+        let edges = if down { [back, front] } else { [front, back] };
+        let [a, b] = [0, 1].map(|i| egui::lerp(self.from[i]..=self.to[i], edges[i]));
+        // Sent elsewhere again and again while it is still long, it must not add up.
+        let most = self.to[1] - self.to[0] + STRETCH;
+        match stretch && b - a > most {
+            true if down => [b - most, b],
+            true => [a, a + most],
+            false => [a, b],
+        }
+    }
+}
+
+/// Where the two edges are now.
 fn glide(ctx: &egui::Context, id: Id, to: [f32; 2], secs: f32, stretch: bool) -> [f32; 2] {
     let (now, pass) = (ctx.input(|i| i.time), ctx.cumulative_pass_nr());
     let at = |g: &Glide| {
         let k = if g.secs > 0.0 { (((now - g.start) as f32) / g.secs).clamp(0.0, 1.0) } else { 1.0 };
-        let ease = |a: f32, b: f32| 1.0 - (1.0 - ((k - a) / (b - a)).clamp(0.0, 1.0)).powi(3);
-        let (front, back) = if stretch {
-            (bezier([0.9, 0.1, 1.0, 0.2], (k * 3.0).min(1.0)), bezier([0.1, 0.9, 0.2, 1.0], ((k * 3.0 - 1.0) / 2.0).max(0.0)))
-        } else {
-            (ease(0.0, 1.0), ease(0.0, 1.0))
-        };
-        let k2 = if g.to[0] > g.from[0] { [back, front] } else { [front, back] };
-        ([0, 1].map(|i| egui::lerp(g.from[i]..=g.to[i], k2[i])), k < 1.0)
+        (g.at(k, stretch), k < 1.0)
     };
     let mut g = match ctx.data(|d| d.get_temp::<Glide>(id)) {
         // Not on screen a moment ago: it is simply there.
@@ -5248,5 +5274,48 @@ impl App {
         }
         self.tab = SHOT_TABS[s.idx].0;
         ctx.request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REST: f32 = 16.0;
+
+    fn way(from: [f32; 2], y: f32) -> Glide {
+        Glide { from, to: [y, y + REST], start: 0.0, secs: 0.5, seen: 0 }
+    }
+
+    #[test]
+    fn the_bar_stays_short_and_never_turns_back() {
+        for dist in [1.0f32, 10.0, 24.0, 40.0, 80.0, 200.0, 600.0] {
+            for y in [300.0 + dist, 300.0 - dist] {
+                let g = way([300.0, 300.0 + REST], y);
+                assert_eq!((g.at(0.0, true).map(f32::round), g.at(1.0, true)), (g.from, g.to));
+                let mut last = g.from;
+                for k in 0..=500 {
+                    let v = g.at(k as f32 / 500.0, true);
+                    let long = v[1] - v[0];
+                    assert!(long > REST - 0.1 && long < REST + STRETCH + 0.1, "{dist} {k}: {long}");
+                    assert!((0..2).all(|i| (v[i] - last[i]) * (y - 300.0).signum() > -0.1), "{dist} {k}: {last:?} -> {v:?}");
+                    last = v;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sent_elsewhere_on_its_way_the_bar_does_not_grow_or_jump() {
+        for turn in [0.1f32, 0.3, 0.34, 0.5, 0.8] {
+            let mut from = [0.0, REST];
+            for n in 0..20 {
+                let g = way(from, [240.0, 40.0, 200.0, 0.0][n % 4]);
+                let v = g.at(0.0, true);
+                assert!((v[0] - from[0]).abs() < 0.1 && (v[1] - from[1]).abs() < 0.1, "{turn} {n}: jumps {from:?} -> {v:?}");
+                from = g.at(turn, true);
+                assert!(from[1] - from[0] < REST + STRETCH + 0.1, "{turn} {n}: {from:?}");
+            }
+        }
     }
 }
