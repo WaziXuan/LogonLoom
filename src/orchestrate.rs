@@ -1192,12 +1192,20 @@ impl Coordinator {
             self.emit(it, waiting, c.to_string(), None);
             let mut streak = 0;
             let mut interval = self.poll_min;
+            // A request sent while a proxy is still coming up can hang although the next one would pass: give
+            // up early and ask again, but allow more time after each that ran out, for connections that are just slow.
+            let mut patience = Duration::from_secs(2);
             loop {
                 if self.cancel.load(Ordering::Relaxed) {
                     self.emit(it, ItemState::Cancelled, "", None);
                     return false;
                 }
-                let (ok, detail) = self.checker.check(c, deadline.saturating_duration_since(Instant::now()));
+                let asked = Instant::now();
+                let left = deadline.saturating_duration_since(asked);
+                let (ok, detail) = self.checker.check(c, if c.kind == ConditionType::Url { left.min(patience) } else { left });
+                if !ok && asked.elapsed() >= patience {
+                    patience = (patience * 2).min(Duration::from_secs(8));
+                }
                 // A probe that only answered after the deadline does not count.
                 let late = Instant::now() > deadline;
                 streak = if ok && !late { streak + 1 } else { 0 };
@@ -1296,5 +1304,42 @@ mod tests {
         assert_eq!(endless, ["a", "b", "e"]);
         // With "b" left out of the run, the loop is open.
         assert!(!c.meets_loop("e", &|i| i.id != "b"));
+    }
+
+    /// A small web server: answer number `n` (from 0) comes after `delay(n)`.
+    fn slow_site(delay: fn(usize) -> Duration) -> Condition {
+        use std::io::{Read, Write};
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("url http://127.0.0.1:{}/ expect=204", site.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for (n, s) in site.incoming().flatten().enumerate() {
+                std::thread::spawn(move || {
+                    let mut s = s;
+                    let _ = s.read(&mut [0; 2048]);
+                    std::thread::sleep(delay(n));
+                    let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+                });
+            }
+        });
+        Condition::parse(&url).unwrap()
+    }
+
+    fn time_to_ready(c: Condition) -> (bool, Duration) {
+        let it = ManagedItem::new("x", Target { kind: TargetKind::Exe, path: "x.exe".into(), args: String::new(), work_dir: String::new(), ps_bypass: false, use_pwsh: false });
+        let co = Coordinator::new(ManagedConfig::default(), Arc::new(SilentLauncher), Arc::new(NetChecker), chrono::Local::now(), "manual", "test");
+        let start = Instant::now();
+        (co.wait_each(&it, &[c], start + Duration::from_secs(25), ItemState::WaitingReady), start.elapsed())
+    }
+
+    #[test]
+    fn a_first_try_that_hangs_does_not_hide_that_it_works() {
+        let (ok, took) = time_to_ready(slow_site(|n| Duration::from_secs(if n == 0 { 20 } else { 0 })));
+        assert!(ok && took < Duration::from_secs(4), "{ok} {took:?}");
+    }
+
+    #[test]
+    fn a_slow_connection_still_counts() {
+        let (ok, took) = time_to_ready(slow_site(|_| Duration::from_secs(5)));
+        assert!(ok, "{took:?}");
     }
 }

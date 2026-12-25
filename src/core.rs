@@ -51,6 +51,10 @@ fn root_cell() -> &'static Mutex<PathBuf> {
         if let Some(d) = test_dir() {
             return Mutex::new(d);
         }
+        // Unit tests stay out of the user's data.
+        if cfg!(test) {
+            return Mutex::new(std::env::temp_dir().join("LogonLoom-unit-tests"));
+        }
         let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         Mutex::new(base.join("LogonLoom"))
     })
