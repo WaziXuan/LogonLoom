@@ -619,6 +619,37 @@ impl Checker for NetChecker {
     }
 }
 
+// How long one web check may take. A request sent while a proxy is still coming up can hang although the next
+// one would pass: give up early and ask again, with more time after each that ran out, for connections that
+// are just slow. After a change here, run proofs/waiting.py.
+const FIRST_TRY: Duration = Duration::from_secs(2);
+const FULL_TRY: Duration = Duration::from_secs(8);
+
+/// Short only while a full try still fits after it and the pause; the second on top is for overhead.
+fn web_budget(left: Duration, patience: Duration, pause: Duration) -> Duration {
+    if left >= patience + pause + FULL_TRY + Duration::from_secs(1) { patience } else { left.min(FULL_TRY) }
+}
+
+/// Timers may fire a little early, so "ran out" is not taken to the millisecond.
+fn more_patience(patience: Duration, took: Duration) -> Duration {
+    if took + Duration::from_millis(250) >= patience { (patience * 2).min(FULL_TRY) } else { patience }
+}
+
+/// `logonloom --selftest waiting`: what the two rules above say, for proofs/waiting.py.
+pub fn print_waiting() {
+    let ms = Duration::from_millis;
+    for patience in [2000, 4000, 8000] {
+        for near in [0, 1, 200, 1999, 2000, 2001, 7999, 8000, 8001, 120_000, 3_600_000].into_iter().chain((patience + 9400)..=(patience + 11_100)) {
+            for pause in [500, 750, 1125, 1687, 2000] {
+                println!("B {near} {patience} {pause} {}", web_budget(ms(near), ms(patience), ms(pause)).as_millis());
+            }
+        }
+        for took in 0..=8600 {
+            println!("M {patience} {took} {}", more_patience(ms(patience), ms(took)).as_millis());
+        }
+    }
+}
+
 fn http_check(c: &Condition, budget: Duration) -> (bool, String) {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     let proxy = if c.proxy.is_empty() {
@@ -631,7 +662,7 @@ fn http_check(c: &Condition, budget: Duration) -> (bool, String) {
     };
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .proxy(proxy)
-        .timeout_global(Some(budget.min(Duration::from_secs(8))))
+        .timeout_global(Some(budget.min(FULL_TRY)))
         .timeout_connect(Some(budget.min(Duration::from_secs(4))))
         .http_status_as_error(false)
         .max_redirects(0)
@@ -1192,9 +1223,7 @@ impl Coordinator {
             self.emit(it, waiting, c.to_string(), None);
             let mut streak = 0;
             let mut interval = self.poll_min;
-            // A request sent while a proxy is still coming up can hang although the next one would pass: give
-            // up early and ask again, but allow more time after each that ran out, for connections that are just slow.
-            let mut patience = Duration::from_secs(2);
+            let mut patience = FIRST_TRY;
             loop {
                 if self.cancel.load(Ordering::Relaxed) {
                     self.emit(it, ItemState::Cancelled, "", None);
@@ -1202,9 +1231,9 @@ impl Coordinator {
                 }
                 let asked = Instant::now();
                 let left = deadline.saturating_duration_since(asked);
-                let (ok, detail) = self.checker.check(c, if c.kind == ConditionType::Url { left.min(patience) } else { left });
-                if !ok && asked.elapsed() >= patience {
-                    patience = (patience * 2).min(Duration::from_secs(8));
+                let (ok, detail) = self.checker.check(c, if c.kind == ConditionType::Url { web_budget(left, patience, interval) } else { left });
+                if !ok {
+                    patience = more_patience(patience, asked.elapsed());
                 }
                 // A probe that only answered after the deadline does not count.
                 let late = Instant::now() > deadline;

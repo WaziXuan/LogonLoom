@@ -38,6 +38,10 @@ pub fn run(which: Option<&str>) -> i32 {
         crate::scripts::print_table();
         return 0;
     }
+    if which == Some("waiting") {
+        crate::orchestrate::print_waiting();
+        return 0;
+    }
     let tmp = std::env::temp_dir().join(format!("LogonLoom-selftest-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp);
     paths::set_root(tmp.clone());

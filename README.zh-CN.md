@@ -48,12 +48,14 @@ logonloom --install-task | --uninstall-task
 logonloom --selftest [pure|orchestrate|system]
 ```
 
-脚本状态的判断规则和通知时机用 [Z3](https://github.com/Z3Prover/z3) 做了证明，并与程序本身逐项核对：
+脚本状态的判断规则、通知时机和网页检查的等待时间用 [Z3](https://github.com/Z3Prover/z3) 做了证明，并与程序本身逐项核对：
 
 ```powershell
 pip install z3-solver
 logonloom --selftest table > table.txt
 python proofs/scripts.py table.txt
+logonloom --selftest waiting > waiting.txt
+python proofs/waiting.py waiting.txt
 ```
 
 `--selftest system` 只会写名为 `LogonLoomSelfTest` 的 HKCU Run 测试值，结束后会清理掉。请在普通终端里运行；由 MSIX 打包的应用启动时，注册表写入会被虚拟化。

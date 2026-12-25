@@ -53,12 +53,14 @@ logonloom --install-task | --uninstall-task
 logonloom --selftest [pure|orchestrate|system]
 ```
 
-The rules that decide how a script is doing and when you are told are proved with [Z3](https://github.com/Z3Prover/z3), and the proof is compared with the program itself:
+The rules that decide how a script is doing, when you are told, and how long a web check waits are proved with [Z3](https://github.com/Z3Prover/z3), and the proofs are compared with the program itself:
 
 ```powershell
 pip install z3-solver
 logonloom --selftest table > table.txt
 python proofs/scripts.py table.txt
+logonloom --selftest waiting > waiting.txt
+python proofs/waiting.py waiting.txt
 ```
 
 `--selftest system` only writes an HKCU Run test value named `LogonLoomSelfTest` and removes it at the end. Run it from a regular terminal: registry writes are virtualized when it is started by an MSIX-packaged app.
