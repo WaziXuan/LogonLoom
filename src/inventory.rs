@@ -221,7 +221,16 @@ pub mod facts {
         v
     }
 
+    /// What the program calls itself.
+    pub fn description(path: &str) -> Option<String> {
+        version_text(path, "FileDescription")
+    }
+
     fn company(path: &str) -> Option<String> {
+        version_text(path, "CompanyName")
+    }
+
+    fn version_text(path: &str, key: &str) -> Option<String> {
         unsafe {
             let w = core::wide(path);
             let size = GetFileVersionInfoSizeW(PCWSTR(w.as_ptr()), None);
@@ -241,7 +250,7 @@ pub mod facts {
                 (0x0409, 0x04B0)
             };
             for (l, c) in [(lang, cp), (0x0409, 0x04B0), (0x0409, 0x04E4), (0x0804, 0x04B0)] {
-                let q = core::wide(&format!("\\StringFileInfo\\{l:04x}{c:04x}\\CompanyName"));
+                let q = core::wide(&format!("\\StringFileInfo\\{l:04x}{c:04x}\\{key}"));
                 if VerQueryValueW(buf.as_ptr() as _, PCWSTR(q.as_ptr()), &mut p, &mut n).as_bool() && n > 0 {
                     let s = String::from_utf16_lossy(std::slice::from_raw_parts(p as *const u16, n as usize));
                     let s = s.trim_end_matches('\0').trim().to_string();

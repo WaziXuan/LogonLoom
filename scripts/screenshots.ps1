@@ -55,6 +55,11 @@ function New-DemoRoot([bool]$En) {
             source_label = $label; extra = ''; fingerprint = $path.ToLower(); ambiguous_path = $false; elevated = $false; needs_admin = [bool]$Admin
         }
     }
+    function App($name, [switch]$Running) {
+        $path = "C:\Program Files\$name\$($name -replace ' ').exe"
+        [ordered]@{ name = $name; target = [ordered]@{ kind = 'Exe'; path = $path; args = ''; work_dir = ''; ps_bypass = $false; use_pwsh = $false }; exe = $path; key = $path.ToLower(); running = [bool]$Running; icon = '' }
+    }
+    Save @((App 'Proxy Client' -Running), (App 'Notes' -Running), (App 'Team Chat' -Running), (App 'Calendar'), (App 'Code Editor'), (App 'Mail'), (App 'Music'), (App 'Paint Studio'), (App 'Photo Album'), (App 'Reader'), (App 'Screen Recorder'), (App 'Spreadsheet'), (App 'Video Player')) 'demo-apps.json'
     $entries = @(
         (Entry 'Proxy Client' StartupFolder $folder 'Contoso' -Off -Mine -Managed)
         (Entry 'Remote Agent' Task $task 'Contoso' -Mine -Managed)

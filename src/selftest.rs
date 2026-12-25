@@ -38,6 +38,10 @@ pub fn run(which: Option<&str>) -> i32 {
         crate::scripts::print_table();
         return 0;
     }
+    if which == Some("apps") {
+        crate::apps::print();
+        return 0;
+    }
     if which == Some("waiting") {
         crate::orchestrate::print_waiting();
         return 0;

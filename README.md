@@ -8,7 +8,7 @@ A startup manager and sign-in orchestrator for Windows. A single exe, written in
 
 - **Startup apps.** One window for Run / RunOnce, Startup folders, scheduled tasks and automatic services, plus special places such as Winlogon, IFEO, policy Run and WMI subscriptions. Entries are grouped into my apps, other apps and Windows components. Missing files, unquoted paths and tasks whose last run failed are pointed out.
 - **Safe switches.** Switches work the way Task Manager's do (StartupApproved, enabling and disabling tasks). Every change is written to a journal first and read back afterwards. Changes can be undone; if another program has touched the same switch since, the undo is refused rather than overwriting it.
-- **Startup plan.** When you add an app to the plan, its original Windows entry is kept but disabled, so it can be restored exactly as it was. Apps start by priority (High, Medium, Low, Delayed), and each one can have:
+- **Startup plan.** Click Add and choose from your installed apps, no path to type; or drop an app, a shortcut or a script on the page. When you add an app that Windows already starts, its original Windows entry is kept but disabled, so it can be restored exactly as it was. Apps start by priority (High, Medium, Low, Delayed), and each one can have:
   - a delay, counted from sign-in;
   - other apps it depends on;
   - conditions to wait for before starting, and conditions that mean it is ready, such as `tcp 127.0.0.1:8080` or `url … proxy=… expect=204`.

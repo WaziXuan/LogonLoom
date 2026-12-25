@@ -9,6 +9,7 @@ use std::sync::mpsc::{channel, Receiver};
 use eframe::egui::{self, vec2, Align, Align2, Color32, FontFamily, FontId, Frame, Id, Layout, Margin, Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder};
 
 use crate::changes::{self, Action, Status};
+use crate::apps;
 use crate::core::{self, paths, t, AppConfig};
 use crate::inventory::{FileState, Health, NativeState, ScanResult, SourceKind, StartupEntry, Tier};
 use crate::orchestrate::{self, Condition, Group, ItemState, ManagedConfig, ManagedItem, RunSummary, Target, TargetKind};
@@ -1208,6 +1209,8 @@ struct Toast {
     msg: String,
     tone: Tone,
     undo: Option<String>,
+    /// The item of the plan it is about.
+    edit: Option<String>,
     until: f64,
 }
 
@@ -1230,6 +1233,12 @@ struct App {
     collapsed: HashSet<Tier>,
     selected: Option<String>,
     editor: Option<Editor>,
+    picker: Option<Picker>,
+    /// What the picker offered last, shown at once the next time while it looks again.
+    picks: Option<Vec<Pick>>,
+    pick_rx: Option<Receiver<Loaded>>,
+    /// With whether it is all white or all black.
+    icons: HashMap<String, (egui::TextureHandle, Option<bool>)>,
     take: Option<TakeDialog>,
     confirm: Option<Confirm>,
     toasts: Vec<Toast>,
@@ -1289,6 +1298,8 @@ struct App {
 
 /// The undo of a removed script, beside those of changes to Windows.
 const UNDO_SCRIPT: &str = "script";
+/// Followed by the id of the item that was added.
+const UNDO_ADD: &str = "add:";
 
 impl App {
     fn new(ctx: &egui::Context, opt: Options) -> Self {
@@ -1320,6 +1331,10 @@ impl App {
             collapsed: [Tier::Windows].into_iter().collect(),
             selected: None,
             editor: None,
+            picker: None,
+            picks: None,
+            pick_rx: None,
+            icons: Default::default(),
             take: None,
             confirm: None,
             toasts: vec![],
@@ -1519,6 +1534,15 @@ impl App {
             }
             return;
         }
+        if let Some(id) = op.strip_prefix(UNDO_ADD) {
+            self.undo_stack.retain(|x| x != &op);
+            self.toasts.retain(|x| x.undo.as_ref() != Some(&op));
+            self.mutate(ctx, |c| {
+                c.items.retain(|i| i.id != id || i.pending || i.origin.is_some());
+                Ok(())
+            });
+            return;
+        }
         let Some(rec) = self.history.iter().find(|r| r.op_id == op).cloned() else {
             self.undo_stack.retain(|x| x != &op);
             return;
@@ -1611,7 +1635,7 @@ impl App {
         let now = ctx.input(|i| i.time);
         // The newest result says how things stand; only problems stay beside it.
         self.toasts.retain(|x| x.tone == Tone::Red);
-        self.toasts.push(Toast { msg: msg.into(), tone, until: now + if undo.is_some() { 10.0 } else { 6.0 }, undo });
+        self.toasts.push(Toast { msg: msg.into(), tone, until: now + if undo.is_some() { 10.0 } else { 6.0 }, undo, edit: None });
         if self.toasts.len() > 3 {
             self.toasts.remove(0);
         }
@@ -1903,7 +1927,7 @@ impl App {
 
     /// A dialog or menu is open, and the page behind it gets no keys.
     fn covered(&self, ctx: &egui::Context) -> bool {
-        self.editor.is_some() || self.script_ed.is_some() || self.take.is_some() || self.confirm.is_some() || self.upd_open || egui::Popup::is_any_open(ctx)
+        self.editor.is_some() || self.picker.is_some() || self.script_ed.is_some() || self.take.is_some() || self.confirm.is_some() || self.upd_open || egui::Popup::is_any_open(ctx)
     }
 
     /// Nothing is being typed and nothing covers the page: single keys mean the list.
@@ -2084,6 +2108,8 @@ impl eframe::App for App {
                 Tab::Settings => self.settings(ui, &ctx),
             }
         });
+        self.dropped(&ctx);
+        self.picker_window(&ctx);
         self.editor_window(&ctx);
         self.script_window(&ctx);
         self.take_window(&ctx);
@@ -2345,6 +2371,7 @@ impl App {
         let Some(next) = self.toasts.iter().map(|t| t.until).reduce(f64::min) else { return };
         ctx.request_repaint_after(std::time::Duration::from_secs_f64((next - now).max(0.02)));
         let mut undo: Option<usize> = None;
+        let mut edit: Option<usize> = None;
         let mut close: Option<usize> = None;
         let area = egui::Area::new(Id::new("toasts")).anchor(Align2::RIGHT_BOTTOM, vec2(-24.0, -20.0)).order(egui::Order::Foreground).show(ctx, |ui| {
             for (i, toast) in self.toasts.iter().enumerate() {
@@ -2365,6 +2392,9 @@ impl App {
                             };
                             ui.label(ico(code, 13.0, toast.tone.solid()));
                             ui.add(egui::Label::new(txt(&toast.msg, 13.0, TEXT())).wrap());
+                            if toast.edit.is_some() && button(ui, t("编辑…", "Edit…")).clicked() {
+                                edit = Some(i);
+                            }
                             if toast.undo.is_some() && button(ui, t("撤销", "Undo")).clicked() {
                                 undo = Some(i);
                             }
@@ -2377,6 +2407,10 @@ impl App {
             }
         });
         self.toast_hover = area.response.contains_pointer();
+        if let Some(id) = edit.and_then(|i| self.toasts.remove(i).edit) {
+            self.open_editor(&id);
+            return;
+        }
         if let Some(i) = undo {
             // Stays up until the undo has really happened.
             let op = self.toasts[i].undo.clone().unwrap_or_default();
@@ -3168,47 +3202,19 @@ fn dep_note(ui: &mut egui::Ui, indent: f32, others: &[(String, String, bool)], d
 impl App {
     fn managed_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut add: Option<Group> = None;
-        let mut take: Option<String> = None;
         let mut launch = false;
         let mut changed = false;
         let launching = self.active.is_some();
         let managed = &mut self.managed;
-        let takeable: Vec<(&str, &str, String, bool)> = self.scan.iter().flat_map(|s| &s.entries).filter(|e| e.can_take_over && !e.managed && e.tier != Tier::Windows).map(|e| (e.id.as_str(), e.name.as_str(), if e.state == NativeState::Enabled { e.source_label.clone() } else { format!("{} · {}", t("已禁用", "Disabled"), e.source_label) }, e.needs_admin && e.kind != SourceKind::Task)).collect();
         page_header(ui, t("启动计划", "Startup plan"), |ui| {
             ui.add_enabled_ui(!launching && !managed.items.is_empty(), |ui| {
                 if primary_ico_button(ui, I_PLAY, t("立即启动", "Start now")).on_hover_text(t("启动计划中的所有应用。正在运行的应用不会重启。", "Starts every app in the plan. Running apps aren't restarted.")).clicked() {
                     launch = true;
                 }
             });
-            menu_button(ui, Feel::Chevron, opens(ico_txt(I_ADD, t("添加", "Add"), 13.0, FontFamily::Proportional, TEXT())), |ui| {
-                ui.set_min_width(300.0);
-                ui.label(txt(t("从启动应用中选择", "Choose from startup apps"), 12.0, TEXT3()));
-                if takeable.is_empty() {
-                    ui.label(txt(t("没有可添加的应用", "No apps to add"), 12.0, TEXT3()));
-                }
-                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                    for (id, name, src, admin) in &takeable {
-                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(280.0), 28.0), Sense::click());
-                        if resp.hovered() || resp.has_focus() {
-                            ui.painter().rect_filled(r, 6, HOVER());
-                        }
-                        let n = ui.painter().text(r.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, short(name, 22), FontId::new(13.0, FontFamily::Proportional), TEXT());
-                        if *admin {
-                            ui.painter().text(egui::pos2(n.right() + 6.0, r.center().y), Align2::LEFT_CENTER, I_SHIELD, FontId::new(11.0, icons()), TEXT3());
-                        }
-                        ui.painter().text(r.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, src, FontId::new(11.0, FontFamily::Proportional), TEXT3());
-                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            take = Some((*id).to_string());
-                            ui.close();
-                        }
-                    }
-                });
-                ui.separator();
-                if ui.add(egui::Button::new(t("自定义应用…", "Custom app…")).frame_when_inactive(false)).clicked() {
-                    add = Some(Group::Medium);
-                    ui.close();
-                }
-            });
+            if press(ui, egui::Button::new(ico_txt(I_ADD, t("添加", "Add"), 13.0, FontFamily::Proportional, TEXT()))).clicked() {
+                add = Some(Group::Medium);
+            }
             menu_button(ui, Feel::Chevron, opens(egui::text::LayoutJob::simple_singleline(t("启动选项", "Startup options").into(), FontId::new(13.0, FontFamily::Proportional), TEXT2())), |ui| {
                 ui.set_min_width(250.0);
                 // Written once the value is settled, not on every step of a drag.
@@ -3237,9 +3243,6 @@ impl App {
                 }
                 Ok(())
             });
-        }
-        if let Some(id) = take {
-            self.entry_action(ctx, &id, Act::Take);
         }
         if launch {
             self.launch(ctx, vec![]);
@@ -3331,7 +3334,7 @@ impl App {
             }
         });
         if let Some(g) = add {
-            self.editor = Some(Editor::blank(g));
+            self.open_picker(ctx, g);
         }
         if let Some((id, a)) = act {
             self.item_action(ctx, id, a, &last);
@@ -3545,7 +3548,7 @@ impl App {
         let mut save = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
         let mut cancel = false;
         let resp = dialog("editor", ctx, 620.0, |ui| {
-            ui.label(sbt(if ed.is_new { t("添加自定义应用", "Add custom app").to_string() } else { tf!("编辑“{}”", "Edit “{}”", ed.orig.name) }, 17.0, TEXT()));
+            ui.label(sbt(if ed.is_new { t("手动添加应用", "Add app manually").to_string() } else { tf!("编辑“{}”", "Edit “{}”", ed.orig.name) }, 17.0, TEXT()));
             ui.add_space(8.0);
             let form = egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(ctx.content_rect().height() - 200.0).show(ui, |ui| {
                 ui.set_width(ui.available_width() - 14.0);
@@ -3565,7 +3568,7 @@ impl App {
                     let it = &mut ed.item;
                     let kind_label = |k: TargetKind| match k {
                         TargetKind::Exe => t("应用 (.exe)", "App (.exe)"),
-                        TargetKind::Shortcut => t("快捷方式 (.lnk)", "Shortcut (.lnk)"),
+                        TargetKind::Shortcut => t("快捷方式或 Microsoft Store 应用", "Shortcut or Microsoft Store app"),
                         TargetKind::Script => t("脚本 (.ps1、.cmd、.vbs)", "Script (.ps1, .cmd, .vbs)"),
                         TargetKind::Task => t("计划任务（用于需要管理员权限的应用）", "Scheduled task (for apps that need administrator rights)"),
                     };
@@ -3577,7 +3580,15 @@ impl App {
                 });
                 let is_task = ed.item.target.kind == TargetKind::Task;
                 row(ui, if is_task { t("任务路径", "Task path") } else { t("路径", "Path") }, &mut |ui| {
-                    field(ui, egui::TextEdit::singleline(&mut ed.item.target.path).margin(FIELD_IN).desired_width(wide).font(egui::TextStyle::Monospace));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !is_task && button(ui, t("浏览…", "Browse…")).clicked() && let Some(a) = pick_file(t("选择应用", "Choose an app")).and_then(|f| apps::from_file(&f)) {
+                            if ed.item.name.trim().is_empty() {
+                                ed.item.name = a.name;
+                            }
+                            ed.item.target = a.target;
+                        }
+                        field(ui, egui::TextEdit::singleline(&mut ed.item.target.path).margin(FIELD_IN).desired_width(wide).font(egui::TextStyle::Monospace));
+                    });
                 });
                 if !is_task {
                     row(ui, t("参数", "Arguments"), &mut |ui| {
@@ -3640,7 +3651,7 @@ impl App {
             }
             ui.add_space(16.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if primary_button(ui, t("保存", "Save")).on_hover_text("Ctrl+S").clicked() {
+                if primary_button(ui, if ed.is_new { t("添加", "Add") } else { t("保存", "Save") }).on_hover_text("Ctrl+S").clicked() {
                     save = true;
                 }
                 if button(ui, if ed.leaving { t("放弃更改", "Discard changes") } else { t("取消", "Cancel") }).clicked() {
@@ -3727,6 +3738,328 @@ impl App {
             }
         }
         self.editor.as_mut().unwrap().errors = errs;
+    }
+}
+
+// ================================================================ choosing an app to add
+
+/// What a click on a row does.
+#[derive(Clone, PartialEq)]
+enum How { Add(apps::App), Take(String), Planned }
+
+#[derive(Clone, PartialEq)]
+struct Pick {
+    name: String,
+    how: How,
+    running: bool,
+    icon: String,
+}
+
+enum Loaded { Rows(Vec<Pick>), Icon(String, egui::ColorImage) }
+
+struct Picker {
+    group: Group,
+    query: String,
+    /// The row the arrow keys are on.
+    sel: usize,
+    /// It was moved by a key: bring it into view.
+    scroll: bool,
+    fresh: bool,
+}
+
+/// Some(true): nothing but white in this icon, Some(false): nothing but black.
+fn one_shade(img: &egui::ColorImage) -> Option<bool> {
+    let seen = || img.pixels.iter().filter(|c| c.a() > 200).map(|c| [c.r(), c.g(), c.b()]);
+    let n = seen().count();
+    let most = |f: fn([u8; 3]) -> bool| n > 0 && seen().filter(|c| f(*c)).count() * 100 >= n * 97;
+    if most(|c| c.iter().all(|x| *x > 225)) { Some(true) } else if most(|c| c.iter().all(|x| *x < 45)) { Some(false) } else { None }
+}
+
+/// One row per app: the installed ones, and what Windows starts already although no menu lists it.
+fn pick_rows(list: Vec<apps::App>, entries: &[(String, String, Option<String>)], managed: &[ManagedItem]) -> Vec<Pick> {
+    let norm = |p: &str| core::procs::normalize(&core::expand_env(p));
+    let planned: HashSet<String> = managed.iter().filter(|i| i.target.args.is_empty() || i.origin.is_some()).filter_map(|i| orchestrate::resolve_exe(&i.target)).map(|x| norm(&x)).collect();
+    // With arguments, one exe can be many apps.
+    let same = |a: &apps::App| managed.iter().any(|i| (&i.target.path, &i.target.args) == (&a.target.path, &a.target.args));
+    let mut starts: Vec<(&String, &String, &Option<String>, String)> = entries.iter().map(|(id, name, exe)| (id, name, exe, exe.as_deref().filter(|x| !core::procs::is_generic_host(x)).map(norm).unwrap_or_default())).collect();
+    let mut out: Vec<Pick> = vec![];
+    for a in list {
+        let how = if same(&a) || planned.iter().any(|p| a.is(p)) {
+            How::Planned
+        } else {
+            starts.iter().find(|e| a.is(&e.3)).map_or_else(|| How::Add(a.clone()), |e| How::Take(e.0.clone()))
+        };
+        starts.retain(|e| !a.is(&e.3));
+        out.push(Pick { name: a.name, how, running: a.running, icon: a.icon });
+    }
+    out.extend(starts.into_iter().map(|(id, name, exe, _)| Pick { name: name.clone(), how: How::Take(id.clone()), running: false, icon: exe.clone().unwrap_or_default() }));
+    out.sort_by_cached_key(|p| (p.how == How::Planned, p.name.to_lowercase()));
+    out
+}
+
+/// The rows to show and how many of them are under "Running". While searching there are no groups.
+fn pick_shown<'a>(rows: &'a [Pick], query: &str) -> (Vec<&'a Pick>, usize) {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        let (mut a, b): (Vec<_>, Vec<_>) = rows.iter().partition(|p| p.running && p.how != How::Planned);
+        let n = a.len();
+        a.extend(b);
+        return (a, n);
+    }
+    let rank = |p: &Pick| {
+        let n = p.name.to_lowercase();
+        let file = || match &p.how {
+            How::Add(a) => a.exe.rsplit('\\').next().unwrap_or_default().to_lowercase(),
+            _ => String::new(),
+        };
+        if n.starts_with(&q) { Some(0) } else if n.split_whitespace().any(|w| w.starts_with(&q)) { Some(1) } else if n.contains(&q) { Some(2) } else if file().contains(&q) { Some(3) } else { None }
+    };
+    let mut v: Vec<_> = rows.iter().filter_map(|p| Some((p.how == How::Planned, rank(p)?, !p.running, p))).collect();
+    v.sort_by_key(|x| (x.0, x.1, x.2));
+    (v.into_iter().map(|x| x.3).collect(), 0)
+}
+
+impl App {
+    fn open_picker(&mut self, ctx: &egui::Context, group: Group) {
+        self.picker = Some(Picker { group, query: String::new(), sel: 0, scroll: false, fresh: true });
+        let entries: Vec<_> = self.scan.iter().flat_map(|s| &s.entries).filter(|e| e.can_take_over && !e.managed && e.tier != Tier::Windows).map(|e| (e.id.clone(), e.name.clone(), e.exe.clone())).collect();
+        let (managed, had) = (self.managed.items.clone(), self.icons.keys().cloned().collect::<HashSet<_>>());
+        let (made_up, c) = (self.play.is_some() && core::test_dir().is_none(), ctx.clone());
+        let side = (20.0 * ctx.pixels_per_point()).round() as i32;
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            crate::tasks::com_init();
+            // Pictures show made-up apps.
+            let list = if made_up { core::load_json(&paths::root().join("demo-apps.json")) } else { apps::list() };
+            let rows = pick_rows(list, &entries, &managed);
+            let _ = tx.send(Loaded::Rows(rows.clone()));
+            c.request_repaint();
+            let (shown, _) = pick_shown(&rows, "");
+            for of in shown.into_iter().map(|p| &p.icon).filter(|i| !i.is_empty() && !had.contains(*i)) {
+                if let Some((n, px)) = apps::icon(of, side) {
+                    // The window was closed: nobody is waiting any more.
+                    if tx.send(Loaded::Icon(of.clone(), egui::ColorImage::from_rgba_premultiplied([n, n], &px))).is_err() {
+                        return;
+                    }
+                    c.request_repaint();
+                }
+            }
+        });
+        self.pick_rx = Some(rx);
+    }
+
+    fn picker_window(&mut self, ctx: &egui::Context) {
+        while let Some(m) = self.pick_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            match m {
+                Loaded::Rows(r) if self.picks.as_ref() != Some(&r) => self.picks = Some(r),
+                Loaded::Rows(_) => {}
+                Loaded::Icon(of, img) => {
+                    let light = one_shade(&img);
+                    self.icons.insert(of.clone(), (ctx.load_texture(of, img, egui::TextureOptions::LINEAR), light));
+                }
+            }
+        }
+        let Some(p) = self.picker.as_mut() else { return };
+        let group = p.group;
+        let (rows, icons) = (self.picks.as_deref(), &self.icons);
+        let hit = |k: egui::Key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+        let (up, down, enter) = (hit(egui::Key::ArrowUp), hit(egui::Key::ArrowDown), hit(egui::Key::Enter));
+        let (mut chosen, mut browse, mut by_hand, mut close) = (None, false, false, false);
+        let resp = dialog("picker", ctx, 480.0, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.horizontal(|ui| {
+                ui.label(sbt(t("添加应用", "Add app"), 17.0, TEXT()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = icon_button(ui, I_CLOSE, t("关闭 (Esc)", "Close (Esc)")).clicked());
+            });
+            ui.add_space(12.0);
+            let r = field(ui, egui::TextEdit::singleline(&mut p.query).id(Id::new("pick_search")).hint_text(t("搜索应用", "Search apps")).desired_width(f32::INFINITY).min_size(vec2(0.0, 34.0)).vertical_align(Align::Center).margin(Margin { left: 34, right: 10, top: 6, bottom: 6 }));
+            ui.painter().text(r.rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, I_SEARCH, FontId::new(13.0, crate::ui::icons()), TEXT3());
+            if std::mem::take(&mut p.fresh) {
+                r.request_focus();
+            }
+            if r.changed() {
+                (p.sel, p.scroll) = (0, true);
+            }
+            ui.add_space(12.0);
+            let h = (ctx.content_rect().height() - 260.0).clamp(120.0, 340.0);
+            let (shown, running) = rows.map(|r| pick_shown(r, &p.query)).unwrap_or_default();
+            // (Those in the plan already come last and cannot be chosen.)
+            let last = shown.iter().filter(|x| x.how != How::Planned).count();
+            if up || down {
+                p.sel = if down { p.sel + 1 } else { p.sel.saturating_sub(1) };
+                p.scroll = true;
+            }
+            p.sel = p.sel.min(last.saturating_sub(1));
+            if enter && last > 0 {
+                chosen = Some(shown[p.sel].how.clone());
+            }
+            if shown.is_empty() {
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), h), Layout::top_down(Align::Center), |ui| {
+                    ui.set_min_height(h);
+                    ui.add_space(h / 2.0 - 36.0);
+                    if rows.is_none() {
+                        busy_mark(ui);
+                        ui.add_space(8.0);
+                        ui.label(txt(t("正在加载应用…", "Loading apps…"), 13.0, TEXT3()));
+                    } else {
+                        ui.label(txt(t("未找到匹配的应用", "No matching apps"), 13.0, TEXT2()));
+                        ui.add_space(6.0);
+                        ui.label(txt(t("可以浏览应用的文件，或将其拖到此处。", "Browse for the app's file, or drop it here."), 12.0, TEXT3()));
+                    }
+                });
+            } else {
+                let scroll = std::mem::take(&mut p.scroll);
+                egui::ScrollArea::vertical().id_salt("picks").auto_shrink([false, false]).max_height(h).show(ui, |ui| {
+                    let w = ui.available_width() - 12.0;
+                    for (i, x) in shown.iter().enumerate() {
+                        if p.query.trim().is_empty() && ((i == 0 && running > 0) || i == running) {
+                            ui.add_space(if i > 0 { 10.0 } else { 0.0 });
+                            let (r, _) = ui.allocate_exact_size(vec2(w, 24.0), Sense::hover());
+                            ui.painter().text(r.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, if i < running { t("正在运行", "Running") } else { t("所有应用", "All apps") }, FontId::new(12.0, semibold()), TEXT2());
+                        }
+                        let off = x.how == How::Planned;
+                        let (r, resp) = ui.allocate_exact_size(vec2(w, 40.0), if off { Sense::hover() } else { Sense::CLICK });
+                        if scroll && i == p.sel {
+                            resp.scroll_to_me(None);
+                        }
+                        if !ui.is_rect_visible(r) {
+                            continue;
+                        }
+                        let pt = ui.painter();
+                        if !off && i == p.sel {
+                            pt.rect_filled(r, 6, SELECTED());
+                        } else if !off && resp.hovered() {
+                            pt.rect_filled(r, 6, if resp.is_pointer_button_down_on() { BTN_HOVER() } else { RAISED() });
+                        }
+                        if !off && i == p.sel {
+                            pt.rect_filled(Rect::from_center_size(egui::pos2(r.left() + 1.5, r.center().y), vec2(3.0, 16.0)), 2, ACCENT());
+                        }
+                        let at = Rect::from_center_size(egui::pos2(r.left() + 22.0, r.center().y), vec2(20.0, 20.0));
+                        match icons.get(&x.icon) {
+                            Some((img, light)) => {
+                                // White on white, or black on black, as made for a taskbar of the other kind.
+                                if *light == Some(!pal::is_dark()) {
+                                    pt.rect_filled(at.expand(2.0), 5, if pal::is_dark() { Color32::from_gray(225) } else { Color32::from_gray(70) });
+                                }
+                                pt.image(img.id(), at, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(if off { 0.45 } else { 1.0 }));
+                            }
+                            None => {
+                                pt.rect_filled(at, 5, RAISED());
+                                pt.text(at.center(), Align2::CENTER_CENTER, x.name.chars().next().unwrap_or(' ').to_uppercase().to_string(), FontId::new(11.0, semibold()), TEXT3());
+                            }
+                        }
+                        let tag = match x.how {
+                            How::Planned => (t("已在启动计划中", "In startup plan"), TEXT3()),
+                            How::Take(_) => (t("登录时启动", "Starts at sign-in"), TEXT2()),
+                            How::Add(_) => ("", TEXT3()),
+                        };
+                        let tag = pt.text(r.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, tag.0, FontId::new(12.0, FontFamily::Proportional), tag.1);
+                        let mut job = egui::text::LayoutJob::simple_singleline(x.name.clone(), FontId::new(13.0, FontFamily::Proportional), if off { TEXT3() } else { TEXT() });
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(tag.left() - r.left() - 54.0);
+                        let g = pt.layout_job(job);
+                        pt.galley(egui::pos2(r.left() + 44.0, r.center().y - g.size().y / 2.0), g, TEXT());
+                        if resp.on_hover_cursor(if off { egui::CursorIcon::Default } else { egui::CursorIcon::PointingHand }).clicked() {
+                            chosen = Some(x.how.clone());
+                        }
+                    }
+                });
+            }
+            ui.add_space(12.0);
+            let r = ui.available_rect_before_wrap();
+            ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, BORDER()));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                browse = button(ui, t("浏览…", "Browse…")).clicked();
+                by_hand = ui.add(egui::Button::new(txt(t("手动输入…", "Enter manually…"), 13.0, TEXT2())).frame_when_inactive(false)).clicked();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(txt(t("也可以将文件拖到此处", "Or drop a file here"), 12.0, TEXT3())));
+            });
+        });
+        if browse {
+            if let Some(f) = pick_file(t("选择应用", "Choose an app")) {
+                self.add_file(ctx, &f, group);
+            }
+        } else if by_hand {
+            self.picker = None;
+            self.editor = Some(Editor::blank(group));
+        } else if let Some(how) = chosen {
+            self.picker = None;
+            match how {
+                How::Add(a) => self.add_app(ctx, &a, group),
+                How::Take(id) => self.take_into(ctx, &id, group),
+                How::Planned => {}
+            }
+        } else if close || resp.should_close() {
+            self.picker = None;
+        }
+    }
+
+    fn take_into(&mut self, ctx: &egui::Context, id: &str, group: Group) {
+        self.entry_action(ctx, id, Act::Take);
+        if let Some(d) = self.take.as_mut().filter(|_| group != Group::Medium) {
+            d.group = group;
+        }
+    }
+
+    /// A file that was browsed for or dropped: the same as choosing that app in the list.
+    fn add_file(&mut self, ctx: &egui::Context, path: &str, group: Group) {
+        let Some(a) = apps::from_file(path) else {
+            self.toast(ctx, t("无法添加此文件。请选择应用、快捷方式或脚本。", "Couldn't add this file. Choose an app, a shortcut or a script."), Tone::Red, None);
+            return;
+        };
+        self.picker = None;
+        let entries: Vec<_> = self.scan.iter().flat_map(|s| &s.entries).filter(|e| e.can_take_over && !e.managed && e.tier != Tier::Windows).map(|e| (e.id.clone(), e.name.clone(), e.exe.clone())).collect();
+        let name = a.name.clone();
+        match pick_rows(vec![a.clone()], &entries, &self.managed.items).into_iter().find(|p| p.name == name && p.icon == a.icon).map(|p| p.how) {
+            Some(How::Take(id)) => self.take_into(ctx, &id, group),
+            Some(How::Planned) => self.toast(ctx, tf!("“{}”已在启动计划中。", "“{}” is already in the startup plan.", name), Tone::Info, None),
+            _ => self.add_app(ctx, &a, group),
+        }
+    }
+
+    fn add_app(&mut self, ctx: &egui::Context, a: &apps::App, group: Group) {
+        let mut item = a.item();
+        item.group = group;
+        let (id, name) = (item.id.clone(), item.name.clone());
+        let r = ManagedConfig::update(|m| {
+            let (before, mut item) = (m.validate(), item.clone());
+            item.order = m.next_order(item.group);
+            m.items.push(item);
+            let errs: Vec<String> = m.validate().into_iter().filter(|e| !before.contains(e)).collect();
+            if errs.is_empty() { Ok(()) } else { Err(errs.join("\n")) }
+        });
+        match r {
+            Ok((m, ())) => {
+                self.managed = m;
+                self.live_for = None;
+                self.focus_item = Some(id.clone());
+                let op = format!("{UNDO_ADD}{id}");
+                self.undo_stack.push(op.clone());
+                self.toast(ctx, tf!("已添加“{}”。下次登录时生效。", "“{}” added. Takes effect at next sign-in.", name), Tone::Green, Some(op));
+                self.toasts.last_mut().unwrap().edit = Some(id);
+            }
+            Err(e) => self.toast(ctx, tf!("无法添加“{}”。{}", "Couldn't add “{}”. {}", name, e), Tone::Red, None),
+        }
+    }
+
+    /// Files dragged onto the startup plan.
+    fn dropped(&mut self, ctx: &egui::Context) {
+        if self.tab != Tab::Managed || self.editor.is_some() || self.take.is_some() || self.confirm.is_some() || self.upd_open {
+            return;
+        }
+        let (over, files) = ctx.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>()));
+        for f in files {
+            let group = self.picker.as_ref().map_or(Group::Medium, |p| p.group);
+            self.add_file(ctx, &f.to_string_lossy(), group);
+        }
+        if over {
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("drop")));
+            let r = ctx.content_rect();
+            p.rect_filled(r, 0, POPUP().gamma_multiply(0.92));
+            p.rect_stroke(r.shrink(12.0), 10, Stroke::new(1.5, ACCENT()), StrokeKind::Inside);
+            p.text(r.center() - vec2(0.0, 12.0), Align2::CENTER_CENTER, t("松开以添加到启动计划", "Drop to add to the startup plan"), FontId::new(15.0, semibold()), TEXT());
+            p.text(r.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, t("应用、快捷方式或脚本", "App, shortcut or script"), FontId::new(12.0, FontFamily::Proportional), TEXT2());
+        }
     }
 }
 
@@ -5156,12 +5489,14 @@ fn play_undo(r: changes::Record) -> Result<String, String> {
     Ok(String::new())
 }
 
-/// One step per line: `click|dbl|rclick|move X Y`, `key NAME`, `ctrl NAME`, `text …`, `wait MS`, `shot FILE`.
+/// One step per line: `click|dbl|rclick|move X Y`, `key NAME`, `ctrl NAME`, `text …`, `over`, `drop FILE`, `wait MS`, `shot FILE`.
 struct Play {
     steps: std::collections::VecDeque<Vec<String>>,
     next: std::time::Instant,
     at: egui::Pos2,
     shot: Option<String>,
+    /// A file is being held over the window.
+    over: bool,
 }
 
 impl Play {
@@ -5176,10 +5511,11 @@ impl Play {
                 "dbl" => steps.extend([mv(&w), one("down"), one("up"), one("down"), one("up")]),
                 "rclick" => steps.extend([mv(&w), one("rdown"), one("rup")]),
                 "text" => steps.push_back(vec!["text".into(), l[4..].trim().into()]),
+                "drop" => steps.extend([one("drop"), std::iter::once("dropped".to_string()).chain(w[1..].iter().cloned()).collect()]),
                 _ => steps.push_back(w),
             }
         }
-        Play { steps, next: std::time::Instant::now() + std::time::Duration::from_millis(1500), at: egui::Pos2::ZERO, shot: None }
+        Play { steps, next: std::time::Instant::now() + std::time::Duration::from_millis(1500), at: egui::Pos2::ZERO, shot: None, over: false }
     }
 
     fn feed(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
@@ -5195,6 +5531,9 @@ impl Play {
         // The real mouse and keyboard stay out of it.
         raw.events.clear();
         raw.focused = true;
+        if self.over {
+            raw.hovered_files.push(Default::default());
+        }
         if self.shot.is_some() || Instant::now() < self.next {
             return;
         }
@@ -5224,6 +5563,10 @@ impl Play {
                     }
                 }
             }
+            // As if this file had been dragged here.
+            "over" => self.over = true,
+            "drop" => self.over = false,
+            "dropped" => raw.dropped_files.push(egui::DroppedFile { path: Some(s[1..].join(" ").into()), ..Default::default() }),
             "focus" => ctx.send_viewport_cmd(egui::ViewportCommand::Focus),
             "wait" => self.next = Instant::now() + Duration::from_millis(num(1) as u64),
             "shot" => {
@@ -5280,6 +5623,30 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_app_is_offered_once_and_the_right_way() {
+        let app = |name: &str, args: &str| {
+            let mut a = apps::from_file(&format!(r"C:\nowhere\{name}.exe")).unwrap();
+            a.target.args = args.into();
+            a
+        };
+        let mut list = vec![app("Chat", ""), app("Mail", ""), app("Notes", ""), app("Browser", "--app=x"), app("Browser", "")];
+        list[2].running = true;
+        let entries = [("run:mail", "Mail Helper", r"C:\NOWHERE\mail.exe"), ("run:old", "Old Tool", r"C:\nowhere\old.exe")].map(|(a, b, c)| (a.to_string(), b.to_string(), Some(c.to_string())));
+        let rows = pick_rows(list, &entries, &[app("Chat", "").item(), app("Browser", "--app=x").item()]);
+        let how = |n: &str| rows.iter().filter(|r| r.name == n).map(|r| &r.how).collect::<Vec<_>>();
+        assert_eq!(rows.len(), 6);
+        assert!(matches!(how("Chat")[..], [How::Planned]));
+        assert!(matches!(how("Mail")[..], [How::Take(id)] if id == "run:mail"), "what Windows starts is taken over, never added twice");
+        assert!(matches!(how("Old Tool")[..], [How::Take(_)]));
+        assert!(matches!(how("Browser")[..], [How::Add(_), How::Planned]), "one exe, two apps");
+        assert!(rows.iter().rev().take(2).all(|r| r.how == How::Planned));
+        let names = |q: &str| pick_shown(&rows, q).0.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+        assert_eq!((names("")[0].as_str(), pick_shown(&rows, "").1), ("Notes", 1));
+        assert_eq!(names(" O"), ["Old Tool", "Notes", "Browser", "Browser"]);
+        assert!(names("zzz").is_empty());
+    }
 
     const REST: f32 = 16.0;
 

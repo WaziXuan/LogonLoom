@@ -418,6 +418,8 @@ pub struct SilentLauncher;
 pub fn resolve_exe(t: &Target) -> Option<String> {
     match t.kind {
         TargetKind::Exe => Some(expand_env(&t.path)),
+        // A Microsoft Store app.
+        TargetKind::Shortcut if t.path.starts_with(crate::apps::STORE) => crate::apps::store_exe(&t.path[crate::apps::STORE.len()..]),
         TargetKind::Shortcut => inventory::read_shortcut(&expand_env(&t.path)).map(|l| l.target).filter(|x| x.to_lowercase().ends_with(".exe")),
         _ => None,
     }
@@ -488,6 +490,7 @@ impl Launcher for SilentLauncher {
                 tasks::run_safely(&t.path)?;
                 Ok(Launched { pid: None, how: crate::core::t("计划任务", "Scheduled task").into() })
             }
+            TargetKind::Shortcut if t.path.starts_with(crate::apps::STORE) => shell_open(&t.path),
             TargetKind::Shortcut => {
                 let lnk = expand_env(&t.path);
                 match inventory::read_shortcut(&lnk) {

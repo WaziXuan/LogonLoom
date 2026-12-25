@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 //! LogonLoom
 
+pub mod apps;
 pub mod changes;
 pub mod core;
 pub mod elevate;
