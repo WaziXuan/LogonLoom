@@ -1,11 +1,12 @@
-# Take the README's pictures. Every app shown is made up: the window reads its data from a
+﻿# Take the README's pictures. Every app shown is made up: the window reads its data from a
 # temporary folder (`--root`), never scans this PC, and never writes a Windows setting.
 # The window opens on a desktop of its own that is never shown, so it cannot appear in front of
 # anything or take the focus; LogonLoom saves the pictures itself. Run with PowerShell 7.
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path (Join-Path $PSScriptRoot '..\target\release\logonloom.exe')).Path
 $out = Join-Path $PSScriptRoot '..\docs\images'
-New-Item -ItemType Directory -Force $out | Out-Null
+$reviewOut = Join-Path $PSScriptRoot '..\docs\screenshots'
+New-Item -ItemType Directory -Force $out, $reviewOut | Out-Null
 Add-Type -AssemblyName System.Drawing
 Add-Type @'
 using System; using System.ComponentModel; using System.Runtime.InteropServices; using System.Text;
@@ -90,8 +91,43 @@ function New-DemoRoot([bool]$En) {
                 $from = $entries | Where-Object name -eq $_.name | Where-Object managed
                 if ($from.kind -eq 'Task') { $_.target.kind = 'Task'; $_.target.path = $from.location; $_.target.args = '' }
                 elseif ($from) { $_.origin = [ordered]@{ entry_id = $from.id; source = $from.source_label; location = $from.location; value_name = $from.value_name; take_over_op = ''; original = @{}; disabled = @{} } }
+                if ($_.id -eq 'd') {
+                    $_.limits = [ordered]@{ preset = 'BackgroundSaver'; include_children = $true; include_install_dir = $true }
+                }
                 $_
             } }) 'managed.json'
+
+    Save ([ordered]@{
+        system_mask = 65535; logical_cpus = 16; processor_groups = 1; is_hybrid = $true
+        e_cores_mask = 65280; single_core_mask = 32768
+        cores = @(
+            [ordered]@{ mask = 3; efficiency_class = 1 }
+            [ordered]@{ mask = 12; efficiency_class = 1 }
+            [ordered]@{ mask = 48; efficiency_class = 1 }
+            [ordered]@{ mask = 192; efficiency_class = 1 }
+            [ordered]@{ mask = 768; efficiency_class = 0 }
+            [ordered]@{ mask = 3072; efficiency_class = 0 }
+            [ordered]@{ mask = 12288; efficiency_class = 0 }
+            [ordered]@{ mask = 49152; efficiency_class = 0 }
+        )
+    }) 'demo-topology.json'
+
+    Save ([ordered]@{
+        main_and_children = @(
+            [ordered]@{ pid = 6012; create_time = 1000; name = 'CloudDrive.exe'; path = 'C:\Program Files\Cloud Drive\CloudDrive.exe'; rel_path = $null; depth = 0 }
+            [ordered]@{ pid = 6188; create_time = 1010; name = 'CloudDrive.Helper.exe'; path = 'C:\Program Files\Cloud Drive\CloudDrive.Helper.exe'; rel_path = $null; depth = 1 }
+            [ordered]@{ pid = 6240; create_time = 1020; name = 'CloudDrive.Indexer.exe'; path = 'C:\Program Files\Cloud Drive\CloudDrive.Indexer.exe'; rel_path = $null; depth = 2 }
+        )
+        install_dir = 'C:\Program Files\Cloud Drive'
+        install_dir_unsafe = $null
+        install_dir_companions = @(
+            [ordered]@{ pid = 6312; create_time = 1030; name = 'CloudSync.Service.exe'; path = 'C:\Program Files\Cloud Drive\26.218.1108.0006\CloudSync.Service.exe'; rel_path = '26.218.1108.0006\CloudSync.Service.exe'; depth = 0 }
+            [ordered]@{ pid = 6404; create_time = 1040; name = 'FileCoAuth.exe'; path = 'C:\Program Files\Cloud Drive\26.218.1108.0006\FileCoAuth.exe'; rel_path = '26.218.1108.0006\FileCoAuth.exe'; depth = 0 }
+        )
+        newly_appeared_other = @(
+            [ordered]@{ pid = 7120; create_time = 1050; name = 'NotesSync.exe'; path = 'C:\Program Files\Notes\NotesSync.exe'; rel_path = $null; depth = 0 }
+        )
+    }) 'demo-related.json'
 
     function Script($id, $name, $task, $log = '', $age = 0, [switch]$Resident) { [ordered]@{ id = $id; name = $name; task = $task; file = ''; log = $log; words = 'error, failed'; max_age_minutes = $age; resident = [bool]$Resident; notify = $true } }
     Save ([ordered]@{ schema_version = 1; scripts = @(
@@ -119,15 +155,16 @@ function New-DemoRoot([bool]$En) {
     $root
 }
 
-function Save-Window([string]$Root, [string]$Tab, [string]$Theme, [string]$File) {
+function Save-Window([string]$Root, [string]$Tab, [string]$Theme, [string]$File, [string]$DestDir = $out, [string[]]$Steps = @()) {
     $play = Join-Path $Root 'play.txt'; $pic = Join-Path $Root 'pic.png'
-    "wait 900`nshot $pic`nwait 400" | Set-Content $play
+    $lines = @('wait 900') + $Steps + @("shot $pic", 'wait 400')
+    $lines -join "`n" | Set-Content $play
     $ok = [Hidden]::Run("`"$exe`" --ui `"--play=$play`" `"--root=$Root`" --theme=$Theme --tab=$Tab --size=1080x680", 15000)
     if (-not (Test-Path $pic)) { throw "${File}: no picture (finished: $ok)" }
     # Saved again: the program writes its PNG files uncompressed.
-    $b = [Drawing.Bitmap]::new($pic); $b.Save((Join-Path $out $File), [Drawing.Imaging.ImageFormat]::Png); $b.Dispose()
+    $b = [Drawing.Bitmap]::new($pic); $b.Save((Join-Path $DestDir $File), [Drawing.Imaging.ImageFormat]::Png); $b.Dispose()
     Remove-Item $pic
-    Write-Host "saved $File"
+    Write-Host "saved $(Join-Path $DestDir $File)"
 }
 
 foreach ($lang in 'en', 'zh') {
@@ -136,5 +173,15 @@ foreach ($lang in 'en', 'zh') {
     Save-Window $root managed light "plan-$lang.png"
     Save-Window $root timeline dark "timeline-$lang.png"
     Save-Window $root scripts light "scripts-$lang.png"
+
+    # Local review screenshots (gitignored docs/screenshots/) for v0.7.0 resource limits UI.
+    Save-Window $root managed light "editor-bg-$lang.png" $reviewOut @('edit d', 'wait 250', 'scroll_end', 'wait 350')
+    Save-Window $root managed light "editor-custom-$lang.png" $reviewOut @('edit d', 'wait 200', 'preset custom', 'prio idle', 'eco 1', 'io very_low', 'affinity mask:0xf000', 'wait 200', 'scroll_end', 'wait 350')
+    Save-Window $root managed light "detect-$lang.png" $reviewOut @('edit d', 'wait 200', 'detect', 'wait 350')
+    if ($lang -eq 'zh') {
+        Save-Window $root managed dark "editor-bg-dark-$lang.png" $reviewOut @('edit d', 'wait 250', 'scroll_end', 'wait 350')
+        Save-Window $root managed dark "editor-custom-dark-$lang.png" $reviewOut @('edit d', 'wait 200', 'preset custom', 'prio idle', 'eco 1', 'io very_low', 'affinity mask:0xf000', 'wait 200', 'scroll_end', 'wait 350')
+        Save-Window $root managed dark "detect-dark-$lang.png" $reviewOut @('edit d', 'wait 200', 'detect', 'wait 350')
+    }
     Remove-Item $root -Recurse -Force
 }

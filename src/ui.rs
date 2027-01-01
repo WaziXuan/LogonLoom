@@ -12,6 +12,7 @@ use crate::changes::{self, Action, Status};
 use crate::apps;
 use crate::core::{self, paths, t, AppConfig};
 use crate::inventory::{FileState, Health, NativeState, ScanResult, SourceKind, StartupEntry, Tier};
+use crate::limits::{self, CpuAffinity, CpuPriority, CpuTopology, IoPriority, LimitPreset, ResourceLimits, SaveLimitAction, SaveToastKind};
 use crate::orchestrate::{self, Condition, Group, ItemState, ManagedConfig, ManagedItem, RunSummary, Target, TargetKind};
 use crate::scripts::{self, Report, Script, State};
 use crate::takeover;
@@ -779,6 +780,9 @@ fn segmented(ui: &mut egui::Ui, items: &[(String, Option<Color32>)], sel: usize)
     let total: f32 = gs.iter().map(|g| g.1).sum::<f32>() + 4.0;
     let (rect, _) = ui.allocate_exact_size(vec2(total, 28.0), Sense::hover());
     ui.painter().rect_filled(rect, 8, RAISED());
+    if pal::is_dark() {
+        ui.painter().rect_stroke(rect, 8, Stroke::new(1.0, BORDER_STRONG()), StrokeKind::Inside);
+    }
     let mut x = rect.left() + 2.0;
     let base = ui.id().with(rect.min.x as i32).with(items.len());
     // The thumb slides to the new choice, under the labels.
@@ -848,8 +852,43 @@ fn paint_box(p: &egui::Painter, b: Rect, on: bool, hovered: bool) {
 
 /// Independent on/off filter: a check box and its label, all of it clickable.
 fn check(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
-    let g = ui.painter().layout_no_wrap(text.to_owned(), FontId::new(12.0, FontFamily::Proportional), TEXT2());
-    let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 22.0, 28.0), Sense::click());
+    check_enabled(ui, text, on, true)
+}
+
+fn check_enabled(ui: &mut egui::Ui, text: &str, on: bool, enabled: bool) -> egui::Response {
+    let col = if enabled { TEXT2() } else { TEXT3().gamma_multiply(0.65) };
+    let g = ui.painter().layout_no_wrap(text.to_owned(), FontId::new(12.0, FontFamily::Proportional), col);
+    let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 22.0, 28.0), if enabled { Sense::click() } else { Sense::hover() });
+    let p = ui.painter();
+    let b = Rect::from_center_size(egui::pos2(rect.left() + 8.0, rect.center().y), vec2(14.0, 14.0));
+    if enabled {
+        paint_box(p, b, on, resp.hovered());
+        if resp.has_focus() {
+            p.rect_stroke(b.expand(2.0), 5, Stroke::new(1.5, ACCENT()), StrokeKind::Inside);
+        }
+    } else if on {
+        p.rect_filled(b, 4, ACCENT_FILL().gamma_multiply(0.45));
+        p.text(b.center(), Align2::CENTER_CENTER, I_CHECK, FontId::new(9.0, icons()), Color32::WHITE.gamma_multiply(0.7));
+    } else {
+        p.rect_filled(b, 4, FIELD().gamma_multiply(0.65));
+        p.rect_stroke(b, 4, Stroke::new(1.0, OUTLINE().gamma_multiply(0.5)), StrokeKind::Inside);
+    }
+    p.galley(egui::pos2(rect.left() + 22.0, rect.center().y - g.size().y / 2.0), g, col);
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// Check box whose label truncates cleanly to the remaining row width (never squeezes sibling columns like PID).
+fn check_trunc(ui: &mut egui::Ui, text: &str, on: bool, mono: bool) -> egui::Response {
+    let avail = ui.available_width().max(48.0);
+    let fam = if mono { FontFamily::Monospace } else { FontFamily::Proportional };
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), FontId::new(12.0, fam), TEXT2());
+    job.wrap = egui::text::TextWrapping::truncate_at_width((avail - 24.0).max(20.0));
+    let g = ui.painter().layout_job(job);
+    let (rect, resp) = ui.allocate_exact_size(vec2((g.size().x + 22.0).min(avail), 24.0), Sense::click());
     let p = ui.painter();
     let b = Rect::from_center_size(egui::pos2(rect.left() + 8.0, rect.center().y), vec2(14.0, 14.0));
     paint_box(p, b, on, resp.hovered());
@@ -858,6 +897,80 @@ fn check(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
     }
     p.galley(egui::pos2(rect.left() + 22.0, rect.center().y - g.size().y / 2.0), g, TEXT2());
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Non-floating thin scrollbar style for dialogs so content stays flush with footer buttons when not overflowing,
+/// and shows a clear, subtle scrollbar thumb when overflowing.
+fn dialog_scroll_style() -> egui::style::ScrollStyle {
+    egui::style::ScrollStyle {
+        floating: false,
+        bar_width: 6.0,
+        bar_inner_margin: 8.0,
+        bar_outer_margin: 0.0,
+        floating_allocated_width: 0.0,
+        foreground_color: false,
+        ..egui::style::ScrollStyle::solid()
+    }
+}
+
+/// Dialog `ScrollArea` with a crisp trackless Fluent pill scrollbar in both light and dark themes
+/// (restores original widget visuals inside the scroll body so form inputs keep their exact chrome).
+fn dialog_scroll_area<R>(
+    ui: &mut egui::Ui,
+    id: &str,
+    max_height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let saved_visuals = ui.visuals().clone();
+    ui.scope(|ui| {
+        ui.spacing_mut().scroll = dialog_scroll_style();
+        let v = ui.visuals_mut();
+        v.extreme_bg_color = Color32::TRANSPARENT;
+        v.widgets.inactive.bg_fill = pal::c(0xC2C2CC, 0x565662);
+        v.widgets.hovered.bg_fill = pal::c(0x9E9EA9, 0x727280);
+        v.widgets.active.bg_fill = pal::c(0x7E7E8A, 0x8E8E9C);
+        v.widgets.inactive.corner_radius = 3.into();
+        v.widgets.hovered.corner_radius = 3.into();
+        v.widgets.active.corner_radius = 3.into();
+        egui::ScrollArea::vertical()
+            .id_salt(id)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+            .auto_shrink([false, true])
+            .max_height(max_height)
+            .show(ui, |ui| {
+                *ui.visuals_mut() = saved_visuals;
+                ui.set_width(ui.available_width());
+                add_contents(ui)
+            })
+    })
+    .inner
+}
+
+/// Top and bottom 1 px boundary hairlines framing an overflowing dialog scroll viewport.
+fn dialog_scroll_hairlines<R>(
+    ui: &egui::Ui,
+    content_x: egui::Rangef,
+    out: &egui::scroll_area::ScrollAreaOutput<R>,
+) {
+    if out.content_size.y <= out.inner_rect.height() + 1.0 {
+        return;
+    }
+    let col = pal::c(0xE0E0E5, 0x3A3A42);
+    ui.painter().hline(content_x, out.inner_rect.top() - 1.0, Stroke::new(1.0, col));
+    ui.painter().hline(content_x, out.inner_rect.bottom() + 1.0, Stroke::new(1.0, col));
+}
+
+/// Subtle 1 px border for ComboBoxes in dark mode so their silhouette matches adjacent inputs.
+fn combo_chrome<R>(ui: &mut egui::Ui, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    if !pal::is_dark() {
+        return f(ui);
+    }
+    ui.scope(|ui| {
+        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_STRONG());
+        ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::new(1.0, TEXT3());
+        f(ui)
+    })
+    .inner
 }
 
 /// What the shield next to a switch means for this entry.
@@ -1121,6 +1234,26 @@ enum Tab { Inventory, Managed, Timeline, Scripts, History, Settings }
 #[derive(PartialEq, Clone, Copy)]
 enum InvFilter { All, Problems, Managed }
 
+fn extra_procs_to_text(list: &[String]) -> String {
+    list.join(", ")
+}
+
+fn parse_extra_procs(text: &str) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = vec![];
+    for part in text.split([',', '，', ';', '；', '\n', '\r']) {
+        let s = part.trim().trim_matches('"').trim();
+        if s.is_empty() {
+            continue;
+        }
+        let key = s.to_lowercase();
+        if seen.insert(key) {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
 struct Editor {
     item: ManagedItem,
     /// As it was when the editor opened: untouched switches keep whatever is on disk by now.
@@ -1130,6 +1263,11 @@ struct Editor {
     deps: Vec<String>,
     wait_for: String,
     ready_when: String,
+    extra_procs_text: String,
+    /// Remembered non-zero custom affinity mask while switching between affinity modes / presets.
+    custom_mask: u64,
+    /// Scroll the form to bottom for the next few frames (used by `--play` screenshot scripts).
+    scroll_bottom_frames: u8,
     errors: Vec<String>,
     /// Closing was asked for with unsaved edits.
     leaving: bool,
@@ -1138,21 +1276,75 @@ struct Editor {
 }
 
 impl Editor {
-    fn new(item: ManagedItem, deps: Vec<String>, is_new: bool) -> Self {
+    fn new(item: ManagedItem, deps: Vec<String>, is_new: bool, topo: &CpuTopology) -> Self {
         let (w, r) = (Condition::to_lines(&item.wait_for), Condition::to_lines(&item.ready_when));
-        Editor { start: (deps.clone(), w.clone(), r.clone()), orig: item.clone(), item, is_new, deps, wait_for: w, ready_when: r, errors: vec![], leaving: false }
+        let extra_procs_text = extra_procs_to_text(&item.limits.extra_processes);
+        let custom_mask = match item.limits.affinity {
+            CpuAffinity::Mask(m) if (m & topo.system_mask) != 0 => m & topo.system_mask,
+            _ if topo.single_core_mask != 0 => topo.single_core_mask,
+            _ if topo.system_mask != 0 => limits::highest_bit(topo.system_mask),
+            _ => 1,
+        };
+        Editor {
+            start: (deps.clone(), w.clone(), r.clone()),
+            orig: item.clone(),
+            item,
+            is_new,
+            deps,
+            wait_for: w,
+            ready_when: r,
+            extra_procs_text,
+            custom_mask,
+            scroll_bottom_frames: 0,
+            errors: vec![],
+            leaving: false,
+        }
     }
 
-    fn blank(g: Group) -> Self {
+    fn blank(g: Group, topo: &CpuTopology) -> Self {
         let mut it = ManagedItem::new("", Target { kind: TargetKind::Exe, path: String::new(), args: String::new(), work_dir: String::new(), ps_bypass: false, use_pwsh: false });
         it.group = g;
-        Self::new(it, vec![], true)
+        Self::new(it, vec![], true, topo)
     }
 
     fn dirty(&self) -> bool {
         let (a, b) = (&self.item, &self.orig);
         (&self.deps, &self.wait_for, &self.ready_when) != (&self.start.0, &self.start.1, &self.start.2)
             || serde_json::to_string(a).ok() != serde_json::to_string(b).ok()
+    }
+}
+
+enum DetectObsMsg {
+    Progress { left_secs: u8, result: limits::RelatedScanResult },
+    Done { result: limits::RelatedScanResult },
+    Error(String),
+}
+
+struct DetectDialog {
+    item: ManagedItem,
+    /// Saved limits used if "Launch and observe 15 s" launches the app (never applies unsaved draft limits).
+    launch_limits: ResourceLimits,
+    result: limits::RelatedScanResult,
+    scanning: bool,
+    scan_rx: Option<Receiver<Result<limits::RelatedScanResult, String>>>,
+    observing: bool,
+    obs_left_secs: u8,
+    obs_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    obs_rx: Option<Receiver<DetectObsMsg>>,
+    obs_error: Option<String>,
+    include_install_dir: bool,
+    /// Lowercase bare process names checked in Group 2 (same install-folder companions).
+    checked_companions: HashSet<String>,
+    /// Original display/path strings checked in Group 3 (newly appeared cross-folder processes).
+    checked_other: HashMap<String, String>,
+    has_observed: bool,
+}
+
+impl Drop for DetectDialog {
+    fn drop(&mut self) {
+        if let Some(c) = &self.obs_cancel {
+            c.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 
@@ -1233,6 +1425,7 @@ struct App {
     collapsed: HashSet<Tier>,
     selected: Option<String>,
     editor: Option<Editor>,
+    detect: Option<DetectDialog>,
     picker: Option<Picker>,
     /// What the picker offered last, shown at once the next time while it looks again.
     picks: Option<Vec<Pick>>,
@@ -1282,8 +1475,12 @@ struct App {
     focused: bool,
     /// Is the program of an orchestrated item running now? None = cannot be told.
     live: HashMap<String, Option<bool>>,
-    live_rx: Option<Receiver<HashMap<String, Option<bool>>>>,
+    /// Live matched-process compliance info per limited item (for Startup plan hover tooltips).
+    live_limits: HashMap<String, limits::ItemLimitsCheckJson>,
+    live_rx: Option<Receiver<(HashMap<String, Option<bool>>, HashMap<String, limits::ItemLimitsCheckJson>)>>,
     live_for: Option<Tab>,
+    /// Optional demo CPU topology (ONLY loaded in `--play` screenshot mode when `demo-topology.json` exists).
+    demo_topo: Option<CpuTopology>,
     toast_hover: bool,
     material: Option<bool>,
     play: Option<Play>,
@@ -1331,6 +1528,7 @@ impl App {
             collapsed: [Tier::Windows].into_iter().collect(),
             selected: None,
             editor: None,
+            detect: None,
             picker: None,
             picks: None,
             pick_rx: None,
@@ -1366,8 +1564,13 @@ impl App {
             scanned_at: None,
             focused: true,
             live: HashMap::new(),
+            live_limits: HashMap::new(),
             live_rx: None,
             live_for: None,
+            demo_topo: (opt.play.is_some() && core::test_dir().is_none())
+                .then(|| std::fs::read_to_string(paths::root().join("demo-topology.json")).ok())
+                .flatten()
+                .and_then(|s| serde_json::from_str::<CpuTopology>(&s).ok()),
             toast_hover: false,
             material: None,
             play: opt.play.map(|p| Play::load(&p.0)),
@@ -1608,9 +1811,16 @@ impl App {
         self.latest().iter().filter(|(id, l)| l.state.is_bad() && self.managed.items.iter().any(|i| &i.id == *id)).count()
     }
 
-    /// Look once, in the background, which orchestrated programs are running.
+    /// Active CPU topology (uses optional `demo_topo` ONLY in `--play` screenshot mode).
+    fn topo(&self) -> &CpuTopology {
+        self.demo_topo.as_ref().unwrap_or_else(|| limits::topology())
+    }
+
+    /// Look once, in the background, which orchestrated programs are running (and live limit compliance).
     fn check_live(&mut self, ctx: &egui::Context) {
-        let items = self.managed.items.clone();
+        let managed = self.managed.clone();
+        let items = managed.items.clone();
+        let demo = self.play.is_some() && core::test_dir().is_none();
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -1625,7 +1835,12 @@ impl App {
                     (i.id.clone(), on)
                 })
                 .collect();
-            let _ = tx.send(seen);
+            let lim = if !demo && items.iter().any(|i| i.enabled && !i.pending && i.limits.preset != LimitPreset::None) {
+                limits::inspect_config_limits(&managed, None).unwrap_or_default()
+            } else {
+                HashMap::new()
+            };
+            let _ = tx.send((seen, lim));
             ctx.request_repaint();
         });
         self.live_rx = Some(rx);
@@ -1777,7 +1992,7 @@ impl App {
     fn update_window(&mut self, ctx: &egui::Context) {
         use std::sync::atomic::Ordering;
         // One dialog at a time: what is being edited comes first.
-        if !self.upd_open || self.editor.is_some() || self.script_ed.is_some() || self.take.is_some() || self.confirm.is_some() {
+        if !self.upd_open || self.editor.is_some() || self.detect.is_some() || self.script_ed.is_some() || self.take.is_some() || self.confirm.is_some() {
             return;
         }
         let Some(r) = self.upd.available().cloned() else {
@@ -1927,7 +2142,7 @@ impl App {
 
     /// A dialog or menu is open, and the page behind it gets no keys.
     fn covered(&self, ctx: &egui::Context) -> bool {
-        self.editor.is_some() || self.picker.is_some() || self.script_ed.is_some() || self.take.is_some() || self.confirm.is_some() || self.upd_open || egui::Popup::is_any_open(ctx)
+        self.editor.is_some() || self.detect.is_some() || self.picker.is_some() || self.script_ed.is_some() || self.take.is_some() || self.confirm.is_some() || self.upd_open || egui::Popup::is_any_open(ctx)
     }
 
     /// Nothing is being typed and nothing covers the page: single keys mean the list.
@@ -2020,6 +2235,14 @@ impl eframe::App for App {
             // From in here: a repaint asked for in the input hook is forgotten.
             ctx.request_repaint_after(p.next.saturating_duration_since(std::time::Instant::now()));
         }
+        let play_acts: Vec<Vec<String>> = self
+            .play
+            .as_mut()
+            .map(|p| p.actions.drain(..).collect())
+            .unwrap_or_default();
+        for act in play_acts {
+            self.run_play_action(&ctx, &act);
+        }
         let now = ctx.input(|i| i.time);
         // Back in the window: whatever the tray or another program did meanwhile should be there.
         let focused = ctx.input(|i| i.focused);
@@ -2062,8 +2285,9 @@ impl eframe::App for App {
             self.live_for = Some(self.tab);
             self.check_live(&ctx);
         }
-        if let Some(Ok(m)) = self.live_rx.as_ref().map(|rx| rx.try_recv()) {
+        if let Some(Ok((m, lim))) = self.live_rx.as_ref().map(|rx| rx.try_recv()) {
             self.live = m;
+            self.live_limits = lim;
             self.live_rx = None;
         }
         if let Some(Ok(m)) = self.scripts_rx.as_ref().map(|rx| rx.try_recv()) {
@@ -2111,6 +2335,7 @@ impl eframe::App for App {
         self.dropped(&ctx);
         self.picker_window(&ctx);
         self.editor_window(&ctx);
+        self.detect_window(&ctx);
         self.script_window(&ctx);
         self.take_window(&ctx);
         self.confirm_window(&ctx);
@@ -3128,6 +3353,8 @@ fn dep_picker(ui: &mut egui::Ui, others: &[(String, String, bool)], deps: &mut V
         p.rect_filled(rect, 6, if resp.hovered() || open { BTN_HOVER() } else { RAISED() });
         if resp.has_focus() || open {
             p.rect_stroke(rect, 6, Stroke::new(1.5, ACCENT()), StrokeKind::Inside);
+        } else if pal::is_dark() {
+            p.rect_stroke(rect, 6, Stroke::new(1.0, if resp.hovered() { TEXT3() } else { BORDER_STRONG() }), StrokeKind::Inside);
         }
         let (text, col) = if names.is_empty() { (t("无", "None").to_string(), TEXT()) } else { (names.join(t("、", ", ")), TEXT()) };
         let mut job = egui::text::LayoutJob::simple_singleline(text, FontId::new(13.0, FontFamily::Proportional), col);
@@ -3404,8 +3631,12 @@ impl App {
         parts.push(match &it.origin {
             Some(o) => (tf!("来源：{}", "Source: {}", o.source), String::new(), TEXT3()),
             None if it.target.kind == TargetKind::Task => (t("来源：计划任务", "Source: Scheduled task").into(), t("由 Windows 在登录时启动。如果没有启动，LogonLoom 会运行该任务。", "Windows starts it at sign-in. If that doesn't happen, LogonLoom runs the task.").into(), TEXT3()),
-            None => (t("自定义", "Custom").into(), String::new(), TEXT3()),
+            None => (t("来源：手动添加", "Source: Manual").into(), String::new(), TEXT3()),
         });
+        if let Some(summary) = limits_row_summary(&it.limits, self.topo()) {
+            let tip = limits_row_tooltip(&it.limits, self.topo(), self.live_limits.get(&it.id));
+            parts.push((summary, tip, TEXT2()));
+        }
         if !it.notes.trim().is_empty() {
             parts.push((it.notes.trim().to_string(), String::new(), TEXT3()));
         }
@@ -3436,7 +3667,15 @@ impl App {
             }
             MAct::Toggle => {
                 // Set to what the user saw flipped, not a blind toggle of whatever is on disk now.
-                let want = !self.managed.items.iter().find(|i| i.id == id).map(|i| i.enabled).unwrap_or(true);
+                let prev_it = self.managed.items.iter().find(|i| i.id == id).cloned();
+                let want = !prev_it.as_ref().map(|i| i.enabled).unwrap_or(true);
+                let live_topo = limits::topology();
+                let had_effective = prev_it
+                    .as_ref()
+                    .is_some_and(|i| i.enabled && !i.pending && i.limits.resolve(live_topo).is_some());
+                let had_limits = prev_it
+                    .as_ref()
+                    .is_some_and(|i| i.limits.resolve(live_topo).is_some());
                 self.mutate(ctx, |c| {
                     let i = c.items.iter_mut().find(|i| i.id == id).ok_or(t("此项目已不存在。", "This item no longer exists."))?;
                     if i.pending {
@@ -3445,6 +3684,35 @@ impl App {
                     i.enabled = want;
                     Ok(())
                 });
+                if had_limits && self.acts() {
+                    limits::notify_tray_limits_changed();
+                    self.live_for = None;
+                    let now_disabled = self.managed.items.iter().find(|i| i.id == id).is_some_and(|i| !i.enabled);
+                    if had_effective
+                        && !want
+                        && now_disabled
+                        && !crate::elevate::raised()
+                        && crate::tray::find_tray().is_none()
+                    {
+                        if let Some(prev_item) = prev_it {
+                            let saved_cfg = self.managed.clone();
+                            let item_id = id.clone();
+                            let name = prev_item.name.clone();
+                            self.work(
+                                ctx,
+                                t("正在恢复进程默认设置…", "Restoring default process settings…").into(),
+                                false,
+                                move || execute_save_limit_action(SaveLimitAction::Restore, true, &item_id, &prev_item, &saved_cfg),
+                                move |a, ctx, (_applied, denied, restored)| {
+                                    a.live_for = None;
+                                    if let Some((msg, tone)) = format_disable_restore_toast(&name, denied, restored) {
+                                        a.toast(ctx, msg, tone, None);
+                                    }
+                                },
+                            );
+                        }
+                    }
+                }
             }
             MAct::Group(g) => self.mutate(ctx, |c| {
                 let order = c.next_order(g);
@@ -3505,7 +3773,84 @@ impl App {
     fn open_editor(&mut self, id: &str) {
         if let Some(it) = self.managed.items.iter().find(|i| i.id == id).cloned() {
             let deps = it.depends_on.iter().map(|d| self.managed.resolve(d).map(|x| x.id.clone()).unwrap_or(d.clone())).collect();
-            self.editor = Some(Editor::new(it, deps, false));
+            let topo = self.topo().clone();
+            self.detect = None;
+            self.editor = Some(Editor::new(it, deps, false, &topo));
+        }
+    }
+
+    fn run_play_action(&mut self, ctx: &egui::Context, act: &[String]) {
+        match act.first().map(String::as_str) {
+            Some("edit") => {
+                if let Some(id) = act.get(1) {
+                    self.open_editor(id);
+                }
+            }
+            Some("preset") => {
+                if let (Some(ed), Some(p)) = (self.editor.as_mut(), act.get(1).map(String::as_str)) {
+                    ed.item.limits.preset = match p {
+                        "none" => LimitPreset::None,
+                        "bg" => LimitPreset::BackgroundSaver,
+                        "custom" => LimitPreset::Custom,
+                        _ => ed.item.limits.preset,
+                    };
+                }
+            }
+            Some("affinity") => {
+                let topo = self.topo().clone();
+                if let (Some(ed), Some(spec)) = (self.editor.as_mut(), act.get(1).map(String::as_str)) {
+                    match spec {
+                        "all" => ed.item.limits.affinity = CpuAffinity::All,
+                        "e" => ed.item.limits.affinity = CpuAffinity::EfficiencyCores,
+                        "single" => ed.item.limits.affinity = CpuAffinity::SingleCore,
+                        s if s.starts_with("mask:") => {
+                            let hex = s.trim_start_matches("mask:").trim_start_matches("0x");
+                            if let Ok(m) = u64::from_str_radix(hex, 16) {
+                                let eff = m & topo.system_mask;
+                                let mask = if eff != 0 { eff } else { ed.custom_mask };
+                                ed.custom_mask = mask;
+                                ed.item.limits.affinity = CpuAffinity::Mask(mask);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some("prio") => {
+                if let (Some(ed), Some(p)) = (self.editor.as_mut(), act.get(1).map(String::as_str)) {
+                    ed.item.limits.priority = match p {
+                        "idle" => CpuPriority::Idle,
+                        "below" => CpuPriority::BelowNormal,
+                        "normal" => CpuPriority::Normal,
+                        "above" => CpuPriority::AboveNormal,
+                        "high" => CpuPriority::High,
+                        _ => CpuPriority::Default,
+                    };
+                }
+            }
+            Some("eco") => {
+                if let (Some(ed), Some(v)) = (self.editor.as_mut(), act.get(1).map(String::as_str)) {
+                    ed.item.limits.efficiency_mode = v == "1" || v == "true";
+                }
+            }
+            Some("io") => {
+                if let (Some(ed), Some(v)) = (self.editor.as_mut(), act.get(1).map(String::as_str)) {
+                    ed.item.limits.io_priority = match v {
+                        "low" => IoPriority::Low,
+                        "very_low" => IoPriority::VeryLow,
+                        _ => IoPriority::Default,
+                    };
+                }
+            }
+            Some("scroll_end") => {
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.scroll_bottom_frames = 3;
+                }
+            }
+            Some("detect") => {
+                self.open_detect_dialog(ctx);
+            }
+            _ => {}
         }
     }
 
@@ -3536,48 +3881,71 @@ impl App {
                 self.write_switch(ctx, *e, false);
                 return;
             }
-            self.change(ctx, t("正在还原…", "Restoring…"), move || takeover::release(&c.item_id));
+            let prev_it = self.managed.items.iter().find(|i| i.id == c.item_id).cloned();
+            let live_topo = limits::topology();
+            let had_effective = prev_it
+                .as_ref()
+                .is_some_and(|i| i.enabled && !i.pending && i.limits.resolve(live_topo).is_some());
+            self.change(ctx, t("正在还原…", "Restoring…"), move || {
+                let r = takeover::release(&c.item_id);
+                if r.is_ok() {
+                    limits::notify_tray_limits_changed();
+                    if had_effective && !crate::elevate::raised() && crate::tray::find_tray().is_none() {
+                        if let Some(prev_item) = prev_it {
+                            let saved_cfg = ManagedConfig::load();
+                            let _ = execute_save_limit_action(SaveLimitAction::Restore, true, &c.item_id, &prev_item, &saved_cfg);
+                        }
+                    }
+                }
+                r
+            });
         } else if cancel || resp.should_close() {
             self.confirm = None;
         }
     }
 
     fn editor_window(&mut self, ctx: &egui::Context) {
+        let detect_open = self.detect.is_some();
+        let topo = self.topo().clone();
         let Some(ed) = self.editor.as_mut() else { return };
         let others: Vec<(String, String, bool)> = self.managed.items.iter().filter(|i| i.id != ed.item.id).map(|i| (i.id.clone(), i.name.clone(), i.ready_when.is_empty())).collect();
-        let mut save = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+        let mut save = !detect_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
         let mut cancel = false;
-        let resp = dialog("editor", ctx, 620.0, |ui| {
+        let mut open_detect = false;
+        let resp = dialog("editor", ctx, 660.0, |ui| {
             ui.label(sbt(if ed.is_new { t("手动添加应用", "Add app manually").to_string() } else { tf!("编辑“{}”", "Edit “{}”", ed.orig.name) }, 17.0, TEXT()));
-            ui.add_space(8.0);
-            let form = egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(ctx.content_rect().height() - 200.0).show(ui, |ui| {
-                ui.set_width(ui.available_width() - 14.0);
-                const LW: f32 = 104.0;
-                let row = |ui: &mut egui::Ui, label: &str, f: &mut dyn FnMut(&mut egui::Ui)| form_row(ui, LW, label, |ui| f(ui));
-                let line = |ui: &mut egui::Ui| {
-                    ui.add_space(5.0);
-                    let r = ui.available_rect_before_wrap();
-                    ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, BORDER()));
-                    ui.add_space(6.0);
-                };
-                let wide = f32::INFINITY;
-                row(ui, t("名称", "Name"), &mut |ui| {
-                    field(ui, egui::TextEdit::singleline(&mut ed.item.name).margin(FIELD_IN).desired_width(wide));
-                });
-                row(ui, t("类型", "Type"), &mut |ui| {
-                    let it = &mut ed.item;
-                    let kind_label = |k: TargetKind| match k {
-                        TargetKind::Exe => t("应用 (.exe)", "App (.exe)"),
-                        TargetKind::Shortcut => t("快捷方式或 Microsoft Store 应用", "Shortcut or Microsoft Store app"),
-                        TargetKind::Script => t("脚本 (.ps1、.cmd、.vbs)", "Script (.ps1, .cmd, .vbs)"),
-                        TargetKind::Task => t("计划任务（用于需要管理员权限的应用）", "Scheduled task (for apps that need administrator rights)"),
-                    };
-                    feel(ui, Feel::Chevron, |ui| egui::ComboBox::from_id_salt("kind").icon(combo_arrow).width(300.0).selected_text(kind_label(it.target.kind)).show_ui(ui, |ui| {
-                        for k in [TargetKind::Exe, TargetKind::Shortcut, TargetKind::Script, TargetKind::Task] {
-                            ui.selectable_value(&mut it.target.kind, k, kind_label(k));
-                        }
-                    }).response);
-                });
+            ui.add_space(12.0);
+            let content_x = ui.available_rect_before_wrap().x_range();
+            let form = dialog_scroll_area(ui, "editor_scroll", (ctx.content_rect().height() - 204.0).max(200.0), |ui| {
+                ui.add_space(4.0);
+                let lw: f32 = if core::english() { 114.0 } else { 104.0 };
+                        let row = |ui: &mut egui::Ui, label: &str, f: &mut dyn FnMut(&mut egui::Ui)| form_row(ui, lw, label, |ui| f(ui));
+                        let line = |ui: &mut egui::Ui| {
+                            ui.add_space(5.0);
+                            let r = ui.available_rect_before_wrap();
+                            ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, BORDER()));
+                            ui.add_space(6.0);
+                        };
+                        let wide = f32::INFINITY;
+                        row(ui, t("名称", "Name"), &mut |ui| {
+                            field(ui, egui::TextEdit::singleline(&mut ed.item.name).margin(FIELD_IN).desired_width(wide));
+                        });
+                        row(ui, t("类型", "Type"), &mut |ui| {
+                            let it = &mut ed.item;
+                            let kind_label = |k: TargetKind| match k {
+                                TargetKind::Exe => t("应用 (.exe)", "App (.exe)"),
+                                TargetKind::Shortcut => t("快捷方式或 Microsoft Store 应用", "Shortcut or Microsoft Store app"),
+                                TargetKind::Script => t("脚本 (.ps1、.cmd、.vbs)", "Script (.ps1, .cmd, .vbs)"),
+                                TargetKind::Task => t("计划任务（用于需要管理员权限的应用）", "Scheduled task (for apps that need administrator rights)"),
+                            };
+                            combo_chrome(ui, |ui| {
+                                feel(ui, Feel::Chevron, |ui| egui::ComboBox::from_id_salt("kind").icon(combo_arrow).width(300.0).selected_text(kind_label(it.target.kind)).show_ui(ui, |ui| {
+                                    for k in [TargetKind::Exe, TargetKind::Shortcut, TargetKind::Script, TargetKind::Task] {
+                                        ui.selectable_value(&mut it.target.kind, k, kind_label(k));
+                                    }
+                                }).response)
+                            });
+                        });
                 let is_task = ed.item.target.kind == TargetKind::Task;
                 row(ui, if is_task { t("任务路径", "Task path") } else { t("路径", "Path") }, &mut |ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3619,7 +3987,7 @@ impl App {
                         dep_picker(ui, &others, &mut ed.deps);
                     }
                 });
-                dep_note(ui, LW, &others, &ed.deps);
+                dep_note(ui, lw, &others, &ed.deps);
                 row(ui, t("启动条件", "Start condition"), &mut |ui| cond_field(ui, &mut ed.wait_for));
                 line(ui);
                 row(ui, t("就绪条件", "Ready condition"), &mut |ui| cond_field(ui, &mut ed.ready_when));
@@ -3637,19 +4005,314 @@ impl App {
                         ed.item.auto_reclaim ^= check(ui, t("如果应用重新启用其 Windows 启动项，则自动将其禁用", "If the app turns its Windows startup entry back on, disable it automatically"), ed.item.auto_reclaim).clicked();
                     });
                 }
+
+                // ---- Resource limits (progressive disclosure right before Notes)
+                line(ui);
+                row(ui, t("资源限制", "Resource limits"), &mut |ui| {
+                    let presets = [LimitPreset::None, LimitPreset::BackgroundSaver, LimitPreset::Custom];
+                    let items: Vec<(String, Option<Color32>)> = presets.iter().map(|p| (p.label().to_string(), None)).collect();
+                    let cur = presets.iter().position(|p| *p == ed.item.limits.preset).unwrap_or(0);
+                    if let Some(i) = segmented(ui, &items, cur) {
+                        ed.item.limits.preset = presets[i];
+                    }
+                });
+
+                if ed.item.limits.preset == LimitPreset::BackgroundSaver {
+                    ui.horizontal(|ui| {
+                        ui.add_space(lw + 8.0);
+                        ui.add(egui::Label::new(txt(bg_saver_summary(&topo), 12.0, TEXT3())).wrap());
+                    });
+                } else if ed.item.limits.preset == LimitPreset::Custom {
+                    row(ui, t("进程优先级", "Process priority"), &mut |ui| {
+                        let prios = [
+                            CpuPriority::Default,
+                            CpuPriority::Idle,
+                            CpuPriority::BelowNormal,
+                            CpuPriority::Normal,
+                            CpuPriority::AboveNormal,
+                            CpuPriority::High,
+                        ];
+                        combo_chrome(ui, |ui| {
+                            feel(ui, Feel::Chevron, |ui| {
+                                egui::ComboBox::from_id_salt("lim_prio")
+                                    .icon(combo_arrow)
+                                    .width(200.0)
+                                    .selected_text(ed.item.limits.priority.label())
+                                    .show_ui(ui, |ui| {
+                                        for p in prios {
+                                            ui.selectable_value(&mut ed.item.limits.priority, p, p.label());
+                                        }
+                                    })
+                                    .response
+                            })
+                        });
+                    });
+                    let eco_conflict = ed.item.limits.priority.is_above_normal();
+                    row(ui, t("效率模式", "Efficiency mode"), &mut |ui| {
+                        let shown_on = !eco_conflict && ed.item.limits.efficiency_mode;
+                        let r = check_enabled(
+                            ui,
+                            t("启用 Windows 效率模式（EcoQoS）", "Enable Windows Efficiency mode (EcoQoS)"),
+                            shown_on,
+                            !eco_conflict,
+                        );
+                        if !eco_conflict && r.clicked() {
+                            ed.item.limits.efficiency_mode = !ed.item.limits.efficiency_mode;
+                        }
+                    });
+                    if eco_conflict {
+                        ui.horizontal(|ui| {
+                            ui.add_space(lw + 8.0);
+                            ui.add(egui::Label::new(txt(t("高于正常或高进程优先级下不可用", "Unavailable with Above normal or High process priority"), 12.0, TEXT3())).wrap());
+                        });
+                    }
+                    row(ui, t("磁盘 I/O", "Disk I/O"), &mut |ui| {
+                        let ios = [IoPriority::Default, IoPriority::Low, IoPriority::VeryLow];
+                        combo_chrome(ui, |ui| {
+                            feel(ui, Feel::Chevron, |ui| {
+                                egui::ComboBox::from_id_salt("lim_io")
+                                    .icon(combo_arrow)
+                                    .width(200.0)
+                                    .selected_text(ed.item.limits.io_priority.label())
+                                    .show_ui(ui, |ui| {
+                                        for io in ios {
+                                            ui.selectable_value(&mut ed.item.limits.io_priority, io, io.label());
+                                        }
+                                    })
+                                    .response
+                            })
+                        });
+                    });
+                    row(ui, t("CPU 核心", "CPU cores"), &mut |ui| {
+                        let cur_mode = ed.item.limits.affinity.mode_code();
+                        let selected_text = affinity_dropdown_label(&ed.item.limits.affinity, &topo);
+                        let mut next_mode = cur_mode;
+                        combo_chrome(ui, |ui| {
+                            feel(ui, Feel::Chevron, |ui| {
+                                egui::ComboBox::from_id_salt("lim_aff")
+                                    .icon(combo_arrow)
+                                    .width(200.0)
+                                    .selected_text(selected_text)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut next_mode, 0, affinity_dropdown_label(&CpuAffinity::All, &topo));
+                                        ui.selectable_value(&mut next_mode, 1, affinity_dropdown_label(&CpuAffinity::EfficiencyCores, &topo));
+                                        ui.selectable_value(&mut next_mode, 2, affinity_dropdown_label(&CpuAffinity::SingleCore, &topo));
+                                        ui.selectable_value(&mut next_mode, 3, affinity_dropdown_label(&CpuAffinity::Mask(1), &topo));
+                                    })
+                                    .response
+                            })
+                        });
+                        if next_mode != cur_mode {
+                            ed.item.limits.affinity = match next_mode {
+                                0 => CpuAffinity::All,
+                                1 => CpuAffinity::EfficiencyCores,
+                                2 => CpuAffinity::SingleCore,
+                                _ => {
+                                    let m = ed.custom_mask & topo.system_mask;
+                                    let safe = if m != 0 {
+                                        m
+                                    } else if topo.single_core_mask != 0 {
+                                        topo.single_core_mask
+                                    } else {
+                                        limits::highest_bit(topo.system_mask).max(1)
+                                    };
+                                    ed.custom_mask = safe;
+                                    CpuAffinity::Mask(safe)
+                                }
+                            };
+                        }
+                        if matches!(ed.item.limits.affinity, CpuAffinity::EfficiencyCores | CpuAffinity::SingleCore) {
+                            if let Some(m) = limits::resolve_affinity(&ed.item.limits.affinity, &topo) {
+                                ui.label(txt(CpuTopology::format_mask_cpus(m), 12.0, TEXT3()));
+                            }
+                        }
+                    });
+                    if let CpuAffinity::Mask(ref mut m) = ed.item.limits.affinity {
+                        if (*m & topo.system_mask) == 0 && topo.system_mask != 0 {
+                            *m = if (ed.custom_mask & topo.system_mask) != 0 {
+                                ed.custom_mask & topo.system_mask
+                            } else {
+                                topo.single_core_mask.max(1) & topo.system_mask
+                            };
+                            ed.custom_mask = *m;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add_space(lw + 8.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                let bits: Vec<u8> = (0..64u8).filter(|&b| (topo.system_mask & (1u64 << b)) != 0).collect();
+                                let cols = 8usize;
+                                let gap = 4.0f32;
+                                let cell_w = ((ui.available_width() - (cols as f32 - 1.0) * gap) / cols as f32).clamp(38.0, 50.0);
+                                for chunk in bits.chunks(cols) {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = gap;
+                                        for &b in chunk {
+                                            let bit_m = 1u64 << b;
+                                            let on = (*m & bit_m) != 0;
+                                            let is_last = (*m & topo.system_mask) == bit_m;
+                                            let (rect, resp) = ui.allocate_exact_size(vec2(cell_w, 26.0), Sense::click());
+                                            let p = ui.painter();
+                                            if on {
+                                                let bg = if resp.hovered() && !is_last { Tone::Info.colors().1 } else { SELECTED() };
+                                                p.rect_filled(rect, 5, bg);
+                                                p.rect_stroke(rect, 5, Stroke::new(1.0, ACCENT()), StrokeKind::Inside);
+                                            } else {
+                                                p.rect_filled(rect, 5, if resp.hovered() { HOVER() } else { FIELD() });
+                                                p.rect_stroke(rect, 5, Stroke::new(1.0, if resp.hovered() { TEXT2() } else { OUTLINE() }), StrokeKind::Inside);
+                                            }
+                                            if resp.has_focus() {
+                                                p.rect_stroke(rect.expand(1.0), 6, Stroke::new(1.5, ACCENT()), StrokeKind::Inside);
+                                            }
+                                            let mut job = egui::text::LayoutJob::default();
+                                            let num_col = if on { TEXT() } else { TEXT3() };
+                                            job.append(
+                                                &b.to_string(),
+                                                0.0,
+                                                egui::TextFormat {
+                                                    font_id: FontId::new(12.0, if on { semibold() } else { FontFamily::Proportional }),
+                                                    color: num_col,
+                                                    valign: Align::Center,
+                                                    ..Default::default()
+                                                },
+                                            );
+                                            if let Some(is_e) = topo.logical_cpu_is_e_core(b) {
+                                                job.append(
+                                                    if is_e { "E" } else { "P" },
+                                                    3.0,
+                                                    egui::TextFormat {
+                                                        font_id: FontId::new(10.0, FontFamily::Proportional),
+                                                        color: if on && is_e { ACCENT() } else { TEXT3() },
+                                                        valign: Align::Center,
+                                                        ..Default::default()
+                                                    },
+                                                );
+                                            }
+                                            let g = p.layout_job(job);
+                                            p.galley(rect.center() - g.size() / 2.0, g, num_col);
+                                            let tip = if is_last {
+                                                t("至少保留 1 个核心", "Keep at least 1 core selected").to_string()
+                                            } else if let Some(is_e) = topo.logical_cpu_is_e_core(b) {
+                                                if is_e {
+                                                    tf!("CPU {} · 能效核", "CPU {} · Efficiency core", b)
+                                                } else {
+                                                    tf!("CPU {} · 性能核", "CPU {} · Performance core", b)
+                                                }
+                                            } else {
+                                                format!("CPU {b}")
+                                            };
+                                            let resp = resp.on_hover_text(tip).on_hover_cursor(if is_last { egui::CursorIcon::Default } else { egui::CursorIcon::PointingHand });
+                                            if resp.clicked() {
+                                                *m = limits::toggle_core_mask_bit(*m, b, topo.system_mask);
+                                                ed.custom_mask = *m;
+                                            }
+                                        }
+                                    });
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.set_min_height(24.0);
+                                    ui.spacing_mut().item_spacing.x = 12.0;
+                                    let sel_n = (*m & topo.system_mask).count_ones();
+                                    ui.label(txt(tf!("已选 {} / {} 个逻辑核心", "{} of {} logical cores selected", sel_n, topo.logical_cpus), 12.0, TEXT3()));
+                                    if link(ui, t("全选", "Select all"), ACCENT()).clicked() && topo.system_mask != 0 {
+                                        *m = topo.system_mask;
+                                        ed.custom_mask = *m;
+                                    }
+                                    let e_btn = if topo.is_hybrid { t("仅能效核", "E-cores only") } else { t("末尾核心", "Last cores") };
+                                    if link(ui, e_btn, ACCENT()).clicked() {
+                                        let em = topo.e_cores_mask & topo.system_mask;
+                                        if em != 0 {
+                                            *m = em;
+                                            ed.custom_mask = *m;
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                    }
+                }
+
+                // Companion process scope + extra processes + Detect button (for both BackgroundSaver and Custom).
+                if ed.item.limits.preset != LimitPreset::None {
+                    let safe_dir_res = cached_safe_dir_check(ctx, &ed.item);
+                    let dir_ok = matches!(safe_dir_res, Some(Ok(_)));
+                    let dir_reason: Option<String> = match &safe_dir_res {
+                        Some(Ok(_)) => None,
+                        Some(Err(reason)) => Some(reason.label().to_string()),
+                        None => Some(t("需要有效的本地程序路径以启用同目录匹配", "Needs a valid local program path for folder matching").to_string()),
+                    };
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(vec2(lw, 28.0), Layout::left_to_right(Align::Center), |ui| {
+                            ui.set_min_width(lw);
+                            ui.label(txt(t("作用范围", "Scope"), 13.0, TEXT2()));
+                        });
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            if check(ui, t("包含子进程", "Include child processes"), ed.item.limits.include_children).clicked() {
+                                ed.item.limits.include_children = !ed.item.limits.include_children;
+                            }
+                            let r = check_enabled(
+                                ui,
+                                t("同时限制同安装目录下的伴生进程", "Include companion processes in the same folder"),
+                                dir_ok && ed.item.limits.include_install_dir,
+                                dir_ok,
+                            );
+                            if dir_ok && r.clicked() {
+                                ed.item.limits.include_install_dir = !ed.item.limits.include_install_dir;
+                            }
+                            if let Some(why) = dir_reason {
+                                ui.add(egui::Label::new(txt(why, 12.0, TEXT3())).wrap());
+                                ui.add_space(4.0);
+                            }
+                        });
+                    });
+                    row(ui, t("附加进程", "Extra processes"), &mut |ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let detect_btn = egui::Button::new(t("探测关联进程…", "Detect related processes…"))
+                                .min_size(vec2(0.0, 28.0));
+                            if ui.scope(|ui| {
+                                ui.spacing_mut().button_padding = vec2(12.0, 4.0);
+                                press(ui, detect_btn)
+                            }).inner.clicked() {
+                                open_detect = true;
+                            }
+                            let hint = RichText::new(t(
+                                "可选，用逗号分隔，如 OneDrive.Sync.Service.exe",
+                                "Optional, comma-separated, e.g. OneDrive.Sync.Service.exe",
+                            ))
+                            .font(FontId::new(12.0, FontFamily::Proportional));
+                            let r = field(
+                                ui,
+                                egui::TextEdit::singleline(&mut ed.extra_procs_text)
+                                    .hint_text(hint)
+                                    .margin(FIELD_IN)
+                                    .desired_width(ui.available_width().max(120.0))
+                                    .font(egui::TextStyle::Monospace),
+                            );
+                            if r.changed() {
+                                ed.item.limits.extra_processes = parse_extra_procs(&ed.extra_procs_text);
+                            }
+                        });
+                    });
+                    line(ui);
+                }
+
                 row(ui, t("备注", "Notes"), &mut |ui| {
                     field(ui, egui::TextEdit::singleline(&mut ed.item.notes).margin(FIELD_IN).desired_width(wide));
                 });
+                ui.add_space(8.0);
+                if ed.scroll_bottom_frames > 0 {
+                    ed.scroll_bottom_frames -= 1;
+                    ui.scroll_to_cursor(Some(Align::BOTTOM));
+                    ui.ctx().request_repaint();
+                }
             });
-            // More below: the form ends at a line, not in the middle of a word.
-            if form.content_size.y > form.inner_rect.height() + 1.0 {
-                ui.painter().hline(form.inner_rect.x_range(), form.inner_rect.bottom() + 1.0, Stroke::new(1.0, BORDER()));
-            }
+            dialog_scroll_hairlines(ui, content_x, &form);
             for e in &ed.errors {
                 ui.add_space(4.0);
                 ui.add(egui::Label::new(txt(e, 12.0, DANGER())).wrap());
             }
-            ui.add_space(16.0);
+            ui.add_space(14.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if primary_button(ui, if ed.is_new { t("添加", "Add") } else { t("保存", "Save") }).on_hover_text("Ctrl+S").clicked() {
                     save = true;
@@ -3662,15 +4325,19 @@ impl App {
                 }
             });
         });
-        if save {
+        if open_detect {
+            self.open_detect_dialog(ctx);
+        } else if save {
             self.save_editor(ctx);
         } else if cancel {
+            self.detect = None;
             self.editor = None;
-        } else if resp.should_close() {
-            // Esc or a click outside: never throws edits away.
+        } else if !detect_open && resp.should_close() {
+            // Esc or a click outside: never throws edits away (and ignored while Detect dialog is on top).
             if ed.dirty() {
                 ed.leaving = true;
             } else {
+                self.detect = None;
                 self.editor = None;
             }
         }
@@ -3683,12 +4350,23 @@ impl App {
         errs.extend(e2);
         ed.item.wait_for = w;
         ed.item.ready_when = r;
+        ed.item.target.path = clean_editor_path(&ed.item.target.path);
+        ed.item.target.work_dir = clean_editor_path(&ed.item.target.work_dir);
+        ed.item.limits.extra_processes = parse_extra_procs(&ed.extra_procs_text);
         if ed.item.name.trim().is_empty() {
             errs.push(t("请输入名称。", "Enter a name.").into());
         }
+        // Normalize Default preset to ResourceLimits::default() on save for clean v0.6.1-compatible JSON.
+        let mut edited = ed.item.clone();
+        if edited.limits.preset == LimitPreset::None {
+            edited.limits = ResourceLimits::default();
+        }
+        errs.extend(edited.limits.validate(&edited.name));
         if errs.is_empty() {
-            let (edited, deps, is_new, orig) = (ed.item.clone(), ed.deps.clone(), ed.is_new, ed.orig.clone());
+            let (deps, is_new, orig) = (ed.deps.clone(), ed.is_new, ed.orig.clone());
             let name = edited.name.clone();
+            let mut prev_on_disk: Option<ManagedItem> = None;
+            let mut saved_item: Option<ManagedItem> = None;
             let r = ManagedConfig::update(|m| {
                 let mut item = edited.clone();
                 // Same items as before (stored by id or by name): not an edit.
@@ -3703,6 +4381,7 @@ impl App {
                         if x.pending {
                             return Err(t("正在处理此项目，请稍后重试。", "This item is being processed. Try again later.").into());
                         }
+                        prev_on_disk = Some(x.clone());
                         // Only what was edited here; everything else stays as it is on disk by now.
                         macro_rules! merge {
                             ($($f:ident),*) => { $(if item.$f != orig.$f { x.$f = item.$f.clone(); })* };
@@ -3710,10 +4389,12 @@ impl App {
                         if x.group != item.group && item.group != orig.group {
                             x.order = end;
                         }
-                        merge!(name, target, delay_seconds, timeout_seconds, depends_on, wait_for, ready_when, running_match, auto_reclaim, notes, group);
+                        merge!(name, target, delay_seconds, timeout_seconds, depends_on, wait_for, ready_when, running_match, auto_reclaim, notes, group, limits);
+                        saved_item = Some(x.clone());
                     }
                     None if is_new => {
                         item.order = end;
+                        saved_item = Some(item.clone());
                         m.items.push(item);
                     }
                     None => return Err(t("此项目已还原或删除。", "This item was restored or deleted.").into()),
@@ -3728,16 +4409,1148 @@ impl App {
             });
             match r {
                 Ok((m, ())) => {
+                    self.detect = None;
                     self.editor = None;
-                    self.managed = m;
+                    self.managed = m.clone();
                     self.live_for = None;
-                    self.toast(ctx, tf!("已保存“{}”。更改将在下次登录时生效。", "“{}” saved. Changes take effect at next sign-in.", name), Tone::Green, None);
+
+                    let live_topo = limits::topology();
+                    let prev_effective = prev_on_disk
+                        .as_ref()
+                        .is_some_and(|p| p.enabled && !p.pending && p.limits.resolve(live_topo).is_some());
+                    let next_effective = saved_item
+                        .as_ref()
+                        .is_some_and(|s| s.enabled && !s.pending && s.limits.resolve(live_topo).is_some());
+                    let action = limits::plan_save_action(prev_effective, next_effective);
+
+                    if !self.acts() || action == SaveLimitAction::None || crate::elevate::raised() {
+                        if self.acts() && (edited.limits != orig.limits || action != SaveLimitAction::None) {
+                            limits::notify_tray_limits_changed();
+                        }
+                        self.toast(ctx, tf!("已保存“{}”。更改将在下次登录时生效。", "“{}” saved. Changes take effect at next sign-in.", name), Tone::Green, None);
+                        return;
+                    }
+
+                    // Immediately apply or restore limits on a background thread (never elevates, never UAC).
+                    let item_id = edited.id.clone();
+                    let saved_cfg = m;
+                    let prev_item = prev_on_disk.unwrap_or(orig);
+                    let label = if action == SaveLimitAction::Restore {
+                        t("正在恢复进程默认设置…", "Restoring default process settings…")
+                    } else {
+                        t("正在应用资源限制…", "Applying resource limits…")
+                    };
+                    self.work(
+                        ctx,
+                        label.into(),
+                        false,
+                        move || execute_save_limit_action(action, prev_effective, &item_id, &prev_item, &saved_cfg),
+                        move |a, ctx, (applied, access_denied, restored)| {
+                            a.live_for = None;
+                            let (msg, tone) = format_save_limit_toast(&name, action, applied, access_denied, restored);
+                            a.toast(ctx, msg, tone, None);
+                        },
+                    );
                     return;
                 }
                 Err(e) => errs.extend(e.lines().map(str::to_string)),
             }
         }
         self.editor.as_mut().unwrap().errors = errs;
+    }
+
+    fn open_detect_dialog(&mut self, ctx: &egui::Context) {
+        let Some(ed) = self.editor.as_ref() else { return };
+        let mut item = ed.item.clone();
+        item.target.path = clean_editor_path(&item.target.path);
+        item.target.work_dir = clean_editor_path(&item.target.work_dir);
+        let launch_limits = detect_launch_limits(ed.is_new, &ed.orig);
+        let include_install_dir = item.limits.include_install_dir;
+        let mut checked_companions: HashSet<String> = HashSet::new();
+        let mut checked_other: HashMap<String, String> = HashMap::new();
+        for raw in &item.limits.extra_processes {
+            let s = raw.trim();
+            if s.is_empty() {
+                continue;
+            }
+            if s.contains(['\\', '/']) {
+                checked_other.insert(s.to_lowercase(), s.to_string());
+            } else {
+                let norm = norm_bare_exe(s);
+                if !norm.is_empty() {
+                    checked_companions.insert(norm);
+                }
+            }
+        }
+
+        // Demo mode loads a synthetic `demo-related.json` fixture and never scans the host PC.
+        if self.play.is_some() && core::test_dir().is_none() {
+            let demo: limits::RelatedScanResult = std::fs::read_to_string(paths::root().join("demo-related.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let has_observed = !demo.newly_appeared_other.is_empty();
+            self.detect = Some(DetectDialog {
+                item,
+                launch_limits,
+                result: demo,
+                scanning: false,
+                scan_rx: None,
+                observing: false,
+                obs_left_secs: 0,
+                obs_cancel: None,
+                obs_rx: None,
+                obs_error: None,
+                include_install_dir,
+                checked_companions,
+                checked_other,
+                has_observed,
+            });
+            return;
+        }
+
+        let (tx, rx) = channel();
+        let scan_item = item.clone();
+        let c = ctx.clone();
+        std::thread::spawn(move || {
+            crate::tasks::com_init();
+            let res = core::procs::in_session_checked().map(|list| {
+                let mut cache = limits::PathCache::new();
+                limits::detect_related_static(&scan_item, &[], &list, &mut cache)
+            });
+            let _ = tx.send(res);
+            c.request_repaint();
+        });
+        self.detect = Some(DetectDialog {
+            item,
+            launch_limits,
+            result: limits::RelatedScanResult::default(),
+            scanning: true,
+            scan_rx: Some(rx),
+            observing: false,
+            obs_left_secs: 0,
+            obs_cancel: None,
+            obs_rx: None,
+            obs_error: None,
+            include_install_dir,
+            checked_companions,
+            checked_other,
+            has_observed: false,
+        });
+    }
+
+    fn start_detect_observation(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.detect.as_mut() else { return };
+        if d.observing {
+            return;
+        }
+        // Demo mode never launches programs or scans the host PC.
+        if self.play.is_some() && core::test_dir().is_none() {
+            d.has_observed = true;
+            return;
+        }
+        let should_launch = d.result.main_and_children.is_empty();
+        if should_launch && crate::elevate::raised() {
+            d.obs_error = Some(crate::tray::raised_text().into());
+            return;
+        }
+
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_bg = std::sync::Arc::clone(&cancel);
+        let (tx, rx) = channel();
+        let item = d.item.clone();
+        let mut launch_item = d.item.clone();
+        launch_item.limits = d.launch_limits.clone();
+        let mut acc = d.result.clone();
+        let c = ctx.clone();
+
+        d.observing = true;
+        d.obs_left_secs = 15;
+        d.obs_cancel = Some(cancel);
+        d.obs_rx = Some(rx);
+        d.obs_error = None;
+        d.has_observed = true;
+
+        std::thread::spawn(move || {
+            use orchestrate::Launcher;
+            crate::tasks::com_init();
+            let t0 = match limits::ProcessSnapshot::capture() {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = tx.send(DetectObsMsg::Error(e));
+                    c.request_repaint();
+                    return;
+                }
+            };
+            if should_launch {
+                if crate::elevate::raised() {
+                    let _ = tx.send(DetectObsMsg::Error(crate::tray::raised_text().into()));
+                    c.request_repaint();
+                    return;
+                }
+                let lock = orchestrate::launch_lock(&item, std::time::Duration::from_secs(2));
+                match lock {
+                    Ok(_guard) => {
+                        match orchestrate::SilentLauncher.find_running(&item) {
+                            Ok(Some(_)) => {}
+                            Ok(None) => {
+                                if let Err(e) = orchestrate::SilentLauncher.launch(&launch_item) {
+                                    let _ = tx.send(DetectObsMsg::Error(tf!("无法启动应用：{}", "Couldn't start the app: {}", e)));
+                                    c.request_repaint();
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send(DetectObsMsg::Error(e));
+                                c.request_repaint();
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(DetectObsMsg::Error(e));
+                        c.request_repaint();
+                        return;
+                    }
+                }
+            }
+            let mut cache = limits::PathCache::new();
+            for elapsed in 1..=15u8 {
+                for _ in 0..10 {
+                    if cancel_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                if cancel_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                if let Ok(list) = core::procs::in_session_checked() {
+                    cache.prune(&list);
+                    let snap = limits::diff_observation_snapshot(&item, &[], &t0, &list, &mut cache);
+                    merge_related_results(&mut acc, snap);
+                }
+                if tx.send(DetectObsMsg::Progress { left_secs: 15 - elapsed, result: acc.clone() }).is_err() {
+                    return;
+                }
+                c.request_repaint();
+            }
+            let _ = tx.send(DetectObsMsg::Done { result: acc });
+            c.request_repaint();
+        });
+    }
+
+    fn detect_window(&mut self, ctx: &egui::Context) {
+        if self.detect.is_none() {
+            return;
+        }
+        // Drain background static scan / observation updates before rendering.
+        if let Some(d) = self.detect.as_mut() {
+            if let Some(rx) = &d.scan_rx {
+                if let Ok(r) = rx.try_recv() {
+                    d.scanning = false;
+                    d.scan_rx = None;
+                    match r {
+                        Ok(res) => d.result = res,
+                        Err(e) => d.obs_error = Some(e),
+                    }
+                }
+            }
+            let mut finished = false;
+            if let Some(rx) = &d.obs_rx {
+                while let Ok(msg) = rx.try_recv() {
+                    match msg {
+                        DetectObsMsg::Progress { left_secs, result } => {
+                            d.obs_left_secs = left_secs;
+                            d.result = result;
+                        }
+                        DetectObsMsg::Done { result } => {
+                            d.result = result;
+                            d.observing = false;
+                            d.obs_left_secs = 0;
+                            finished = true;
+                        }
+                        DetectObsMsg::Error(e) => {
+                            d.obs_error = Some(e);
+                            d.observing = false;
+                            d.obs_left_secs = 0;
+                            finished = true;
+                        }
+                    }
+                }
+            }
+            if finished {
+                d.obs_rx = None;
+                d.obs_cancel = None;
+            }
+        }
+
+        let include_children = self.editor.as_ref().is_none_or(|ed| ed.item.limits.include_children);
+        let Some(d) = self.detect.as_mut() else { return };
+        let (mut close, mut apply, mut start_obs, mut stop_obs) = (false, false, false, false);
+        let resp = dialog("detect", ctx, 580.0, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(sbt(t("探测关联进程", "Detect related processes"), 17.0, TEXT()));
+                if !d.item.name.trim().is_empty() {
+                    ui.label(txt(format!("· {}", d.item.name.trim()), 13.0, TEXT3()));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let clicked = ui.scope(|ui| {
+                        ui.spacing_mut().button_padding = vec2(0.0, 0.0);
+                        let close_btn = egui::Button::new(ico(I_CLOSE, 13.0, TEXT2()))
+                            .frame_when_inactive(false)
+                            .min_size(vec2(22.0, 22.0));
+                        feel(ui, Feel::Icon, |ui| ui.add(close_btn)).0.on_hover_text(t("关闭 (Esc)", "Close (Esc)")).clicked()
+                    }).inner;
+                    if clicked {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(12.0);
+            let content_x = ui.available_rect_before_wrap().x_range();
+
+            let body = dialog_scroll_area(ui, "detect_scroll", (ctx.content_rect().height() - 180.0).clamp(200.0, 480.0), |ui| {
+                if d.scanning {
+                        ui.add_space(16.0);
+                        ui.horizontal(|ui| {
+                            busy_mark(ui);
+                            ui.label(txt(t("正在扫描运行中的进程…", "Scanning running processes…"), 13.0, TEXT2()));
+                        });
+                        ui.add_space(16.0);
+                        return;
+                    }
+
+                    let group_box = || {
+                        Frame::new()
+                            .fill(SURFACE())
+                            .stroke(Stroke::new(1.0, BORDER()))
+                            .corner_radius(8)
+                            .inner_margin(Margin::symmetric(12, 8))
+                    };
+
+                    // Group 1: Main process & multi-level child tree (read-only)
+                    ui.horizontal(|ui| {
+                        ui.label(sbt(t("主进程与子进程树", "Main process and child tree"), 12.0, TEXT2()));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let note = if include_children {
+                                t("已由“包含子进程”自动覆盖", "Automatically covered by “Include child processes”")
+                            } else {
+                                t("在编辑页勾选“包含子进程”即可自动覆盖", "Check “Include child processes” in Edit to cover")
+                            };
+                            ui.label(txt(note, 11.0, TEXT3()));
+                        });
+                    });
+                    ui.add_space(3.0);
+                    group_box().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().interact_size.y = 20.0;
+                        if d.result.main_and_children.is_empty() {
+                            ui.label(txt(t("当前未检测到运行中的主进程。", "Main process isn't currently running."), 12.0, TEXT3()));
+                        } else {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            for p in &d.result.main_and_children {
+                                ui.horizontal(|ui| {
+                                    ui.set_min_height(20.0);
+                                    if p.depth > 0 {
+                                        ui.add_space(((p.depth - 1).min(5) as f32) * 16.0 + 4.0);
+                                        let (cr, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
+                                        let stroke = Stroke::new(1.0, BORDER_STRONG());
+                                        let x = cr.left() + 3.0;
+                                        let cy = cr.center().y;
+                                        ui.painter().line_segment([egui::pos2(x, cr.top() + 1.0), egui::pos2(x, cy)], stroke);
+                                        ui.painter().line_segment([egui::pos2(x, cy), egui::pos2(cr.right(), cy)], stroke);
+                                    }
+                                    ui.label(RichText::new(format!("PID {}", p.pid)).font(FontId::new(12.0, FontFamily::Monospace)).color(TEXT3()));
+                                    ui.label(txt("·", 12.0, TEXT3()));
+                                    let name_rt = if p.depth == 0 {
+                                        sbt(&p.name, 13.0, TEXT())
+                                    } else {
+                                        txt(&p.name, 12.0, TEXT2())
+                                    };
+                                    let r = ui.add(egui::Label::new(name_rt).truncate());
+                                    if let Some(path) = &p.path {
+                                        r.on_hover_text(path);
+                                    }
+                                });
+                            }
+                        }
+                    });
+                    ui.add_space(10.0);
+
+                    // Group 2: Same install-folder companion processes
+                    ui.horizontal(|ui| {
+                        ui.label(sbt(t("同安装目录伴生进程", "Companion processes in the same folder"), 12.0, TEXT2()));
+                        if let Some(dir) = &d.result.install_dir {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add(egui::Label::new(RichText::new(short(dir, 44)).font(FontId::new(11.0, FontFamily::Monospace)).color(TEXT3())).truncate())
+                                    .on_hover_text(dir);
+                            });
+                        }
+                    });
+                    ui.add_space(3.0);
+                    group_box().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if let Some(reason) = d.result.install_dir_unsafe {
+                            ui.horizontal_top(|ui| {
+                                ui.label(ico(I_WARN, 13.0, WARNING()));
+                                ui.add(egui::Label::new(txt(reason.label(), 12.0, TEXT2())).wrap());
+                            });
+                        } else if d.result.install_dir.is_none() {
+                            ui.add(egui::Label::new(txt(t("需要有效的本地程序路径以识别同安装目录伴生进程。", "A valid local program path is needed to identify companions in the same folder."), 12.0, TEXT3())).wrap());
+                        } else {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            if check(
+                                ui,
+                                t("同时限制同安装目录下的伴生进程（推荐）", "Include companion processes in the same folder (recommended)"),
+                                d.include_install_dir,
+                            )
+                            .clicked()
+                            {
+                                d.include_install_dir = !d.include_install_dir;
+                            }
+                            if d.result.install_dir_companions.is_empty() {
+                                ui.label(txt(t("当前未发现其他同目录运行中进程。", "No other running processes found in this folder."), 12.0, TEXT3()));
+                            } else {
+                                ui.spacing_mut().interact_size.y = 22.0;
+                                let mut seen_names: HashSet<String> = HashSet::new();
+                                for p in &d.result.install_dir_companions {
+                                    let disp = p.rel_path.as_deref().unwrap_or(&p.name);
+                                    let key = norm_bare_exe(&p.name);
+                                    if d.include_install_dir {
+                                        ui.horizontal(|ui| {
+                                            ui.set_min_height(22.0);
+                                            ui.add_space(4.0);
+                                            ui.label(ico(I_CHECK, 11.0, SUCCESS()));
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                ui.add(egui::Label::new(txt(t("已覆盖", "Covered"), 11.0, TEXT3())).wrap_mode(egui::TextWrapMode::Extend));
+                                                ui.add(egui::Label::new(txt("·", 11.0, TEXT3())).wrap_mode(egui::TextWrapMode::Extend));
+                                                ui.add(egui::Label::new(RichText::new(format!("PID {}", p.pid)).font(FontId::new(11.0, FontFamily::Monospace)).color(TEXT3())).wrap_mode(egui::TextWrapMode::Extend));
+                                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                                    let r = ui.add(egui::Label::new(RichText::new(disp).font(FontId::new(12.0, FontFamily::Monospace)).color(TEXT())).truncate());
+                                                    if let Some(path) = &p.path {
+                                                        r.on_hover_text(path);
+                                                    }
+                                                });
+                                            });
+                                        });
+                                    } else if seen_names.insert(key.clone()) {
+                                        let on = d.checked_companions.contains(&key);
+                                        ui.horizontal(|ui| {
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                ui.add(egui::Label::new(RichText::new(format!("PID {}", p.pid)).font(FontId::new(11.0, FontFamily::Monospace)).color(TEXT3())).wrap_mode(egui::TextWrapMode::Extend));
+                                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                                    let r = check_trunc(ui, disp, on, true);
+                                                    let r = if let Some(path) = &p.path { r.on_hover_text(path) } else { r };
+                                                    if r.clicked() {
+                                                        if on {
+                                                            d.checked_companions.remove(&key);
+                                                        } else {
+                                                            d.checked_companions.insert(key.clone());
+                                                        }
+                                                    }
+                                                });
+                                            });
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+                    // Group 3: Other new processes during observation (cross-folder, unchecked by default)
+                    if d.has_observed || d.observing || !d.result.newly_appeared_other.is_empty() {
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.label(sbt(t("期间新出现的其他进程（跨目录）", "Other new processes during observation (other folders)"), 12.0, TEXT2()));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(txt(t("请核对后再勾选", "Review before selecting"), 11.0, WARNING()));
+                            });
+                        });
+                        ui.add_space(3.0);
+                        group_box().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.add(egui::Label::new(txt(t("默认不勾选。已自动排除通用宿主与 LogonLoom，避免误限观察期间打开的其他软件。", "Unchecked by default. Generic hosts and LogonLoom are excluded so unrelated apps aren't limited by mistake."), 11.0, TEXT3())).wrap());
+                            if d.result.newly_appeared_other.is_empty() {
+                                ui.label(txt(t("观察期间未发现其他跨目录新进程。", "No other new processes appeared during observation."), 12.0, TEXT3()));
+                            } else {
+                                let mut seen_other: HashSet<String> = HashSet::new();
+                                for p in &d.result.newly_appeared_other {
+                                    let candidate = p.path.clone().unwrap_or_else(|| p.name.clone());
+                                    let key = candidate.to_lowercase();
+                                    if !seen_other.insert(key.clone()) {
+                                        continue;
+                                    }
+                                    let on = d.checked_other.contains_key(&key);
+                                    ui.horizontal(|ui| {
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.add(egui::Label::new(RichText::new(format!("PID {}", p.pid)).font(FontId::new(11.0, FontFamily::Monospace)).color(TEXT3())).wrap_mode(egui::TextWrapMode::Extend));
+                                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                                let r = check_trunc(ui, &p.name, on, false);
+                                                let r = if let Some(path) = &p.path { r.on_hover_text(path) } else { r };
+                                                if r.clicked() {
+                                                    if on {
+                                                        d.checked_other.remove(&key);
+                                                    } else {
+                                                        d.checked_other.insert(key.clone(), candidate.clone());
+                                                    }
+                                                }
+                                                if let Some(path) = &p.path {
+                                                    ui.add(egui::Label::new(RichText::new(path).font(FontId::new(11.0, FontFamily::Monospace)).color(TEXT3())).truncate())
+                                                        .on_hover_text(path);
+                                                }
+                                            });
+                                        });
+                                    });
+                                }
+                            }
+                        });
+                    }
+            });
+            dialog_scroll_hairlines(ui, content_x, &body);
+            if let Some(err) = &d.obs_error {
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(txt(err, 12.0, DANGER())).wrap());
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if d.observing {
+                    busy_mark(ui);
+                    ui.label(txt(tf!("观察中，剩余 {} 秒", "Observing, {} s left", d.obs_left_secs), 12.0, TEXT2()));
+                    if button(ui, t("停止观察", "Stop")).clicked() {
+                        stop_obs = true;
+                    }
+                } else {
+                    let has_main = !d.result.main_and_children.is_empty();
+                    let lbl = if has_main {
+                        t("观察 15 秒新出现的进程", "Observe new processes for 15 s")
+                    } else {
+                        t("启动并观察 15 秒", "Launch and observe 15 s")
+                    };
+                    ui.add_enabled_ui(!d.scanning, |ui| {
+                        if button(ui, lbl).clicked() {
+                            start_obs = true;
+                        }
+                    });
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if primary_button(ui, t("应用勾选", "Apply selection")).clicked() {
+                        apply = true;
+                    }
+                    if button(ui, t("取消", "Cancel")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+
+        if stop_obs {
+            if let Some(d) = self.detect.as_mut() {
+                if let Some(c) = d.obs_cancel.take() {
+                    c.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                d.observing = false;
+                d.obs_left_secs = 0;
+                d.obs_rx = None;
+            }
+        } else if start_obs {
+            self.start_detect_observation(ctx);
+        } else if apply {
+            if let Some(d) = self.detect.take() {
+                if let Some(ed) = self.editor.as_mut() {
+                    if d.result.install_dir.is_some() && d.result.install_dir_unsafe.is_none() {
+                        ed.item.limits.include_install_dir = d.include_install_dir;
+                    }
+                    ed.item.limits.extra_processes = apply_detect_extras(
+                        &ed.item.limits.extra_processes,
+                        &d.result,
+                        d.include_install_dir,
+                        &d.checked_companions,
+                        &d.checked_other,
+                    );
+                    ed.extra_procs_text = extra_procs_to_text(&ed.item.limits.extra_processes);
+                }
+            }
+        } else if close || resp.should_close() {
+            self.detect = None;
+        }
+    }
+}
+
+fn norm_bare_exe(s: &str) -> String {
+    let base = limits::exe_basename_lower(s);
+    if base.is_empty() || base.ends_with(".exe") {
+        base
+    } else {
+        format!("{base}.exe")
+    }
+}
+
+/// Merge checked Group 2 (bare companion names) and Group 3 (cross-folder paths/names) into
+/// `existing`, preserving unrelated manual entries (including full-path entries that share a Group 2 basename).
+fn apply_detect_extras(
+    existing: &[String],
+    result: &limits::RelatedScanResult,
+    include_install_dir: bool,
+    checked_companions: &HashSet<String>,
+    checked_other: &HashMap<String, String>,
+) -> Vec<String> {
+    let shown_comp: HashSet<String> = result
+        .install_dir_companions
+        .iter()
+        .map(|p| norm_bare_exe(&p.name))
+        .collect();
+    let shown_other: HashSet<String> = result
+        .newly_appeared_other
+        .iter()
+        .map(|p| p.path.as_deref().unwrap_or(&p.name).to_lowercase())
+        .collect();
+    let mut next_extras: Vec<String> = existing
+        .iter()
+        .filter(|raw| {
+            let s = raw.trim();
+            let low = s.to_lowercase();
+            let is_path = s.contains(['\\', '/']);
+            let base = norm_bare_exe(s);
+            (is_path || !shown_comp.contains(&base)) && !shown_other.contains(&low)
+        })
+        .cloned()
+        .collect();
+    let mut seen_lower: HashSet<String> = next_extras.iter().map(|s| s.to_lowercase()).collect();
+    let mut seen_bare: HashSet<String> = next_extras
+        .iter()
+        .filter(|s| !s.contains(['\\', '/']))
+        .map(|s| norm_bare_exe(s))
+        .collect();
+    if !include_install_dir {
+        for p in &result.install_dir_companions {
+            let key = norm_bare_exe(&p.name);
+            if checked_companions.contains(&key)
+                && limits::sanitize_detected_extra(
+                    &p.name,
+                    false,
+                    limits::is_generic_host_name(&p.name),
+                    limits::is_critical_process(&p.name),
+                )
+                && seen_bare.insert(key)
+            {
+                seen_lower.insert(p.name.to_lowercase());
+                next_extras.push(p.name.clone());
+            }
+        }
+    }
+    for p in &result.newly_appeared_other {
+        let cand = p.path.clone().unwrap_or_else(|| p.name.clone());
+        let key = cand.to_lowercase();
+        if let Some(val) = checked_other.get(&key) {
+            let is_path = val.contains(['\\', '/']);
+            if limits::sanitize_detected_extra(
+                val,
+                is_path,
+                limits::is_generic_host_name(val),
+                limits::is_critical_process(val),
+            ) && seen_lower.insert(val.to_lowercase())
+            {
+                next_extras.push(val.clone());
+            }
+        }
+    }
+    next_extras
+}
+
+/// Cached per-frame safe-install-dir check for `editor_window` to avoid repeated `.lnk` / `GetLongPathNameW` syscalls.
+fn cached_safe_dir_check(
+    ctx: &egui::Context,
+    item: &ManagedItem,
+) -> Option<Result<String, limits::UnsafeInstallDirReason>> {
+    type CacheVal = ((u8, String, String), Option<Result<String, limits::UnsafeInstallDirReason>>);
+    let kind_code = match item.target.kind {
+        TargetKind::Exe => 0,
+        TargetKind::Shortcut => 1,
+        TargetKind::Script => 2,
+        TargetKind::Task => 3,
+    };
+    let key = (kind_code, item.target.path.clone(), item.running_match.clone());
+    let id = Id::new("editor_safe_dir_cache");
+    if let Some((cached_key, cached_res)) = ctx.data(|d| d.get_temp::<CacheVal>(id)) {
+        if cached_key == key {
+            return cached_res;
+        }
+    }
+    let res = limits::anchor_install_dir(item).map(|(dir, exe)| limits::check_safe_install_dir(&dir, &exe));
+    ctx.data_mut(|d| d.insert_temp::<CacheVal>(id, (key, res.clone())));
+    res
+}
+
+fn bg_saver_summary(topo: &CpuTopology) -> String {
+    let idx = topo.single_core_index().unwrap_or(0);
+    if topo.is_hybrid {
+        tf!(
+            "空闲优先级 · 效率模式 · 极低磁盘 I/O · 单能效核（CPU {}）",
+            "Idle priority · Efficiency mode · Very low disk I/O · Single efficiency core (CPU {})",
+            idx
+        )
+    } else {
+        tf!(
+            "空闲优先级 · 效率模式 · 极低磁盘 I/O · 单核（CPU {}）",
+            "Idle priority · Efficiency mode · Very low disk I/O · Single core (CPU {})",
+            idx
+        )
+    }
+}
+
+fn affinity_dropdown_label(a: &CpuAffinity, topo: &CpuTopology) -> &'static str {
+    match a {
+        CpuAffinity::All => t("不限", "All cores"),
+        CpuAffinity::EfficiencyCores => {
+            if topo.is_hybrid {
+                t("仅能效核", "Efficiency cores")
+            } else {
+                t("末尾核心", "Last cores")
+            }
+        }
+        CpuAffinity::SingleCore => {
+            if topo.is_hybrid {
+                t("单能效核", "Single efficiency core")
+            } else {
+                t("单核", "Single core")
+            }
+        }
+        CpuAffinity::Mask(_) => t("指定核心", "Specific cores"),
+    }
+}
+
+fn limits_row_summary(limits: &ResourceLimits, topo: &CpuTopology) -> Option<String> {
+    let ep = limits.resolve(topo)?;
+    if limits.preset == LimitPreset::BackgroundSaver {
+        return Some(t("后台节能 · 单核", "Background saver · Single core").into());
+    }
+    let mut parts: Vec<String> = vec![];
+    match ep.priority {
+        CpuPriority::Default => {}
+        CpuPriority::Idle => parts.push(t("空闲优先级", "Idle priority").into()),
+        CpuPriority::BelowNormal => parts.push(t("低于正常优先级", "Below normal priority").into()),
+        CpuPriority::Normal => parts.push(t("正常优先级", "Normal priority").into()),
+        CpuPriority::AboveNormal => parts.push(t("高于正常优先级", "Above normal priority").into()),
+        CpuPriority::High => parts.push(t("高优先级", "High priority").into()),
+    }
+    if ep.efficiency_mode {
+        parts.push(t("效率模式", "Efficiency mode").into());
+    }
+    match ep.io_priority {
+        IoPriority::Default => {}
+        IoPriority::Low => parts.push(t("低 I/O", "Low I/O").into()),
+        IoPriority::VeryLow => parts.push(t("极低 I/O", "Very low I/O").into()),
+    }
+    if ep.affinity_mask.is_some() {
+        match limits.affinity {
+            CpuAffinity::All => {}
+            CpuAffinity::EfficiencyCores => parts.push(
+                if topo.is_hybrid {
+                    t("能效核", "Efficiency cores")
+                } else {
+                    t("末尾核心", "Last cores")
+                }
+                .into(),
+            ),
+            CpuAffinity::SingleCore => parts.push(
+                if topo.is_hybrid {
+                    t("单能效核", "Single E-core")
+                } else {
+                    t("单核", "Single core")
+                }
+                .into(),
+            ),
+            CpuAffinity::Mask(m) => {
+                let n = (m & topo.system_mask).count_ones();
+                parts.push(if n == 1 {
+                    t("1 核心", "1 core").into()
+                } else {
+                    tf!("{} 核心", "{} cores", n)
+                });
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn limits_row_tooltip(
+    limits: &ResourceLimits,
+    topo: &CpuTopology,
+    live: Option<&limits::ItemLimitsCheckJson>,
+) -> String {
+    let Some(ep) = limits.resolve(topo) else {
+        return String::new();
+    };
+    let mut lines = vec![
+        tf!("资源限制：{}", "Resource limits: {}", limits.preset.label()),
+        tf!("进程优先级：{}", "Process priority: {}", ep.priority.label()),
+        tf!(
+            "效率模式：{}",
+            "Efficiency mode: {}",
+            if ep.efficiency_mode { t("开", "On") } else { t("关", "Off") }
+        ),
+        tf!("磁盘 I/O：{}", "Disk I/O: {}", ep.io_priority.label()),
+    ];
+    let aff_line = match ep.affinity_mask {
+        None => t("CPU 核心：不限", "CPU cores: All cores").to_string(),
+        Some(mask) => {
+            let mode_lbl = if limits.preset == LimitPreset::BackgroundSaver {
+                affinity_dropdown_label(&CpuAffinity::SingleCore, topo)
+            } else {
+                affinity_dropdown_label(&limits.affinity, topo)
+            };
+            tf!("CPU 核心：{}（{}）", "CPU cores: {} ({})", mode_lbl, CpuTopology::format_mask_cpus(mask))
+        }
+    };
+    lines.push(aff_line);
+
+    let mut scope: Vec<String> = vec![];
+    if limits.include_children {
+        scope.push(t("包含子进程", "Include child processes").into());
+    }
+    if limits.include_install_dir {
+        scope.push(t("同安装目录伴生进程", "Same-folder companions").into());
+    }
+    if !limits.extra_processes.is_empty() {
+        scope.push(tf!("附加：{}", "Extra: {}", limits.extra_processes.join(", ")));
+    }
+    if !scope.is_empty() {
+        lines.push(tf!("作用范围：{}", "Scope: {}", scope.join(t("、", ", "))));
+    }
+
+    if let Some(info) = live {
+        if !info.matched_processes.is_empty() {
+            let total = info.matched_processes.len();
+            let ok = info.matched_processes.iter().filter(|p| p.compliant).count();
+            let denied = info.matched_processes.iter().filter(|p| p.access_denied).count();
+            let mut st = tf!("当前匹配：{} 个进程（{} 个已受限", "Matched now: {} processes ({} compliant", total, ok);
+            if denied > 0 {
+                st.push_str(&tf!("，{} 个管理员进程无法限制", ", {} administrator processes skipped", denied));
+            }
+            st.push_str(t("）", ")"));
+            lines.push(st);
+        }
+    }
+    lines.join("\n")
+}
+
+fn merge_related_results(acc: &mut limits::RelatedScanResult, cur: limits::RelatedScanResult) {
+    acc.install_dir = cur.install_dir;
+    acc.install_dir_unsafe = cur.install_dir_unsafe;
+
+    let mut main_keys: HashSet<(u32, i64)> = acc.main_and_children.iter().map(|p| (p.pid, p.create_time)).collect();
+    for p in cur.main_and_children {
+        if main_keys.insert((p.pid, p.create_time)) {
+            acc.main_and_children.push(p);
+        }
+    }
+
+    let mut comp_keys: HashSet<(u32, i64)> = acc.install_dir_companions.iter().map(|p| (p.pid, p.create_time)).collect();
+    for p in cur.install_dir_companions {
+        let k = (p.pid, p.create_time);
+        if !main_keys.contains(&k) && comp_keys.insert(k) {
+            acc.install_dir_companions.push(p);
+        }
+    }
+    acc.install_dir_companions.retain(|p| !main_keys.contains(&(p.pid, p.create_time)));
+
+    let mut other_keys: HashSet<(u32, i64)> = acc.newly_appeared_other.iter().map(|p| (p.pid, p.create_time)).collect();
+    for p in cur.newly_appeared_other {
+        let k = (p.pid, p.create_time);
+        if !main_keys.contains(&k) && !comp_keys.contains(&k) && other_keys.insert(k) {
+            acc.newly_appeared_other.push(p);
+        }
+    }
+    acc.newly_appeared_other.retain(|p| {
+        let k = (p.pid, p.create_time);
+        !main_keys.contains(&k) && !comp_keys.contains(&k)
+    });
+}
+
+fn is_state_non_default(st: &limits::ProcessLimitState) -> bool {
+    use windows::Win32::System::Threading::NORMAL_PRIORITY_CLASS;
+    st.eco_qos == Some(true)
+        || st.priority_class != NORMAL_PRIORITY_CLASS.0
+        || st.io_priority.is_some_and(|v| v != 2)
+        || st.affinity_mask.is_some_and(|m| st.system_affinity_mask != 0 && m != st.system_affinity_mask)
+}
+
+fn clean_editor_path(s: &str) -> String {
+    s.trim().trim_matches('"').trim().to_string()
+}
+
+/// Limits used if `DetectDialog` launches an item prior to saving: saved `orig.limits` (or default for a new item),
+/// so unsaved draft limits never leak onto a process if the user later cancels.
+fn detect_launch_limits(is_new: bool, orig: &ManagedItem) -> ResourceLimits {
+    if is_new {
+        ResourceLimits::default()
+    } else {
+        orig.limits.clone()
+    }
+}
+
+/// Background worker for `save_editor` / standalone disable / standalone release: applies or restores limits
+/// immediately without blocking UI or triggering UAC, coordinating cleanly with the resident tray's Job Object
+/// ownership and preserving cross-item ownership.
+fn execute_save_limit_action(
+    action: SaveLimitAction,
+    prev_effective: bool,
+    item_id: &str,
+    prev_item: &ManagedItem,
+    saved_cfg: &ManagedConfig,
+) -> (usize, usize, usize) {
+    if crate::elevate::raised() {
+        return (0, 0, 0);
+    }
+    let has_tray = crate::tray::find_tray().is_some();
+    match action {
+        SaveLimitAction::None => (0, 0, 0),
+        SaveLimitAction::Apply => {
+            if prev_effective && has_tray {
+                // Let the resident tray update/clear any tracking Job Object limits first so relaxed settings aren't clamped.
+                limits::notify_tray_limits_changed();
+                std::thread::sleep(std::time::Duration::from_millis(180));
+            }
+            let topo = limits::topology();
+            let prev_policy = prev_effective.then(|| prev_item.limits.resolve(topo)).flatten();
+            let new_item = saved_cfg.items.iter().find(|i| i.id == item_id);
+            let new_policy = new_item.and_then(|i| i.limits.resolve(topo));
+            let only = HashSet::from([item_id.to_string()]);
+
+            let run_pass = || -> (usize, HashSet<u32>, bool) {
+                let mut applied = 0usize;
+                let mut denied_pids: HashSet<u32> = HashSet::new();
+                let mut any_failed = false;
+                if let Ok(list) = core::procs::in_session_checked() {
+                    let mut cache = limits::PathCache::new();
+                    let active_owners = limits::compute_active_owners(saved_cfg, None, &list, &mut cache);
+                    if prev_effective {
+                        if let (Some(ni), Some(np)) = (new_item, new_policy.as_ref()) {
+                            let (relaxed_reps, dropped_reps) = limits::apply_item_transition_delta(
+                                Some(prev_item),
+                                prev_policy.as_ref(),
+                                &[],
+                                ni,
+                                np,
+                                &active_owners,
+                                &list,
+                                &mut cache,
+                            );
+                            for r in relaxed_reps.into_iter().chain(dropped_reps) {
+                                match r.outcome {
+                                    limits::ApplyOutcome::AccessDenied => {
+                                        denied_pids.insert(r.pid);
+                                    }
+                                    limits::ApplyOutcome::Failed(_) => {
+                                        any_failed = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    for rep in limits::apply_config_limits_with_procs(saved_cfg, Some(&only), None, &list, &mut cache) {
+                        applied += rep.applied + rep.already_compliant;
+                        if rep.failed > 0 {
+                            any_failed = true;
+                        }
+                        for p in rep.processes {
+                            if matches!(p.outcome, limits::ApplyOutcome::AccessDenied) {
+                                denied_pids.insert(p.pid);
+                            }
+                        }
+                    }
+                }
+                (applied, denied_pids, any_failed)
+            };
+
+            let (mut applied, mut denied_pids, any_failed) = run_pass();
+            if any_failed && prev_effective && has_tray {
+                // One brief retry in case the tray was still updating its tracking Job Object.
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                let (a2, d2, _) = run_pass();
+                applied = a2;
+                denied_pids = d2;
+            }
+            limits::notify_tray_limits_changed();
+            (applied, denied_pids.len(), 0)
+        }
+        SaveLimitAction::Restore => {
+            // Record currently non-default matched PIDs (excluding PIDs owned by other active items)
+            // before waking the tray to clear its Job Object & restore.
+            let mut pre_non_default: HashSet<u32> = HashSet::new();
+            if has_tray {
+                if let Ok(pre_list) = core::procs::in_session_checked() {
+                    let mut pre_cache = limits::PathCache::new();
+                    let pre_active_owned = limits::compute_active_owned_pids(saved_cfg, None, &pre_list, &mut pre_cache);
+                    let pre_by_pid: HashMap<u32, &core::procs::Proc> = pre_list.iter().map(|p| (p.pid, p)).collect();
+                    let matched = limits::collect_item_matches(prev_item, &prev_item.limits, &[], &pre_list, &mut pre_cache);
+                    for pid in matched.into_keys() {
+                        if !limits::should_restore_pid(true, pre_active_owned.contains(&pid)) {
+                            continue;
+                        }
+                        let expected_ct = pre_by_pid.get(&pid).map(|p| p.create_time);
+                        if limits::read_process_state_checked(pid, expected_ct).is_ok_and(|st| is_state_non_default(&st)) {
+                            pre_non_default.insert(pid);
+                        }
+                    }
+                }
+                limits::notify_tray_limits_changed();
+                std::thread::sleep(std::time::Duration::from_millis(180));
+            }
+            let mut restored = 0usize;
+            let mut denied = 0usize;
+            if let Ok(list) = core::procs::in_session_checked() {
+                let mut cache = limits::PathCache::new();
+                let active_owned = limits::compute_active_owned_pids(saved_cfg, None, &list, &mut cache);
+                for r in limits::restore_item_processes(prev_item, &[], &active_owned, &list, &mut cache) {
+                    match r.outcome {
+                        limits::ApplyOutcome::Restored => restored += 1,
+                        limits::ApplyOutcome::AlreadyCompliant if pre_non_default.contains(&r.pid) => restored += 1,
+                        limits::ApplyOutcome::AccessDenied => denied += 1,
+                        _ => {}
+                    }
+                }
+            }
+            limits::notify_tray_limits_changed();
+            (0, denied, restored)
+        }
+    }
+}
+
+fn format_disable_restore_toast(name: &str, access_denied: usize, restored: usize) -> Option<(String, Tone)> {
+    if access_denied > 0 {
+        let msg = if restored > 0 {
+            if access_denied == 1 {
+                tf!(
+                    "已禁用“{}”，已恢复 {} 个进程；1 个管理员进程无法由普通权限恢复。",
+                    "“{}” disabled. Defaults restored for {}; 1 administrator process can't be changed without administrator rights.",
+                    name,
+                    restored
+                )
+            } else {
+                tf!(
+                    "已禁用“{}”，已恢复 {} 个进程；{} 个管理员进程无法由普通权限恢复。",
+                    "“{}” disabled. Defaults restored for {}; {} administrator processes can't be changed without administrator rights.",
+                    name,
+                    restored,
+                    access_denied
+                )
+            }
+        } else if access_denied == 1 {
+            tf!(
+                "已禁用“{}”。1 个管理员进程无法由普通权限恢复。",
+                "“{}” disabled. 1 administrator process can't be changed without administrator rights.",
+                name
+            )
+        } else {
+            tf!(
+                "已禁用“{}”。{} 个管理员进程无法由普通权限恢复。",
+                "“{}” disabled. {} administrator processes can't be changed without administrator rights.",
+                name,
+                access_denied
+            )
+        };
+        Some((msg, Tone::Yellow))
+    } else if restored > 0 {
+        let msg = if restored == 1 {
+            tf!("已禁用“{}”，已恢复 1 个运行中进程的默认设置。", "“{}” disabled. Defaults restored for 1 running process.", name)
+        } else {
+            tf!("已禁用“{}”，已恢复 {} 个运行中进程的默认设置。", "“{}” disabled. Defaults restored for {} running processes.", name, restored)
+        };
+        Some((msg, Tone::Green))
+    } else {
+        None
+    }
+}
+
+fn format_save_limit_toast(
+    name: &str,
+    action: SaveLimitAction,
+    applied: usize,
+    access_denied: usize,
+    restored: usize,
+) -> (String, Tone) {
+    match limits::classify_save_toast(action, applied, access_denied, restored) {
+        SaveToastKind::AppliedRunning => {
+            let msg = if applied == 1 {
+                tf!("已保存“{}”，已限制 1 个正在运行的进程。", "“{}” saved. 1 running process limited.", name)
+            } else {
+                tf!("已保存“{}”，已限制 {} 个正在运行的进程。", "“{}” saved. {} running processes limited.", name, applied)
+            };
+            (msg, Tone::Green)
+        }
+        SaveToastKind::RestoredRunning => {
+            let msg = if restored == 1 {
+                tf!("已保存“{}”，已恢复 1 个运行中进程的默认设置。", "“{}” saved. Defaults restored for 1 running process.", name)
+            } else {
+                tf!("已保存“{}”，已恢复 {} 个运行中进程的默认设置。", "“{}” saved. Defaults restored for {} running processes.", name, restored)
+            };
+            (msg, Tone::Green)
+        }
+        SaveToastKind::AccessDenied => {
+            let msg = match action {
+                SaveLimitAction::Apply if applied > 0 => {
+                    if access_denied == 1 {
+                        tf!(
+                            "已保存“{}”，已限制 {} 个进程；1 个管理员进程无法由普通权限限制。",
+                            "“{}” saved. {} processes limited; 1 administrator process can't be limited without administrator rights.",
+                            name,
+                            applied
+                        )
+                    } else {
+                        tf!(
+                            "已保存“{}”，已限制 {} 个进程；{} 个管理员进程无法由普通权限限制。",
+                            "“{}” saved. {} processes limited; {} administrator processes can't be limited without administrator rights.",
+                            name,
+                            applied,
+                            access_denied
+                        )
+                    }
+                }
+                SaveLimitAction::Restore if restored > 0 => {
+                    if access_denied == 1 {
+                        tf!(
+                            "已保存“{}”，已恢复 {} 个进程；1 个管理员进程无法由普通权限恢复。",
+                            "“{}” saved. Defaults restored for {}; 1 administrator process can't be changed without administrator rights.",
+                            name,
+                            restored
+                        )
+                    } else {
+                        tf!(
+                            "已保存“{}”，已恢复 {} 个进程；{} 个管理员进程无法由普通权限恢复。",
+                            "“{}” saved. Defaults restored for {}; {} administrator processes can't be changed without administrator rights.",
+                            name,
+                            restored,
+                            access_denied
+                        )
+                    }
+                }
+                _ => {
+                    if access_denied == 1 {
+                        tf!(
+                            "已保存“{}”。1 个管理员进程无法由普通权限限制。",
+                            "“{}” saved. 1 administrator process can't be limited without administrator rights.",
+                            name
+                        )
+                    } else {
+                        tf!(
+                            "已保存“{}”。{} 个管理员进程无法由普通权限限制。",
+                            "“{}” saved. {} administrator processes can't be limited without administrator rights.",
+                            name,
+                            access_denied
+                        )
+                    }
+                }
+            };
+            (msg, Tone::Yellow)
+        }
+        SaveToastKind::WillApplyOnLaunch => (
+            tf!("已保存“{}”。更改将在应用启动时生效。", "“{}” saved. Changes take effect when the app starts.", name),
+            Tone::Green,
+        ),
     }
 }
 
@@ -3981,7 +5794,9 @@ impl App {
             }
         } else if by_hand {
             self.picker = None;
-            self.editor = Some(Editor::blank(group));
+            let topo = self.topo().clone();
+            self.detect = None;
+            self.editor = Some(Editor::blank(group, &topo));
         } else if let Some(how) = chosen {
             self.picker = None;
             match how {
@@ -4044,7 +5859,7 @@ impl App {
 
     /// Files dragged onto the startup plan.
     fn dropped(&mut self, ctx: &egui::Context) {
-        if self.tab != Tab::Managed || self.editor.is_some() || self.take.is_some() || self.confirm.is_some() || self.upd_open {
+        if self.tab != Tab::Managed || self.editor.is_some() || self.detect.is_some() || self.take.is_some() || self.confirm.is_some() || self.upd_open {
             return;
         }
         let (over, files) = ctx.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>()));
@@ -5489,9 +7304,11 @@ fn play_undo(r: changes::Record) -> Result<String, String> {
     Ok(String::new())
 }
 
-/// One step per line: `click|dbl|rclick|move X Y`, `key NAME`, `ctrl NAME`, `text …`, `over`, `drop FILE`, `wait MS`, `shot FILE`.
+/// One step per line: `click|dbl|rclick|move X Y`, `key NAME`, `ctrl NAME`, `text …`, `over`, `drop FILE`, `wait MS`, `shot FILE`,
+/// or demo UI actions (`edit ID`, `preset none|bg|custom`, `prio ...`, `eco 0|1`, `io ...`, `affinity ...`, `scroll_end`, `detect`).
 struct Play {
     steps: std::collections::VecDeque<Vec<String>>,
+    actions: std::collections::VecDeque<Vec<String>>,
     next: std::time::Instant,
     at: egui::Pos2,
     shot: Option<String>,
@@ -5515,7 +7332,7 @@ impl Play {
                 _ => steps.push_back(w),
             }
         }
-        Play { steps, next: std::time::Instant::now() + std::time::Duration::from_millis(1500), at: egui::Pos2::ZERO, shot: None, over: false }
+        Play { steps, actions: std::collections::VecDeque::new(), next: std::time::Instant::now() + std::time::Duration::from_millis(1500), at: egui::Pos2::ZERO, shot: None, over: false }
     }
 
     fn feed(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
@@ -5572,6 +7389,9 @@ impl Play {
             "shot" => {
                 self.shot = s.get(1).cloned();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            }
+            "edit" | "preset" | "prio" | "eco" | "io" | "affinity" | "scroll_end" | "detect" => {
+                self.actions.push_back(s);
             }
             _ => {}
         }
@@ -5684,5 +7504,87 @@ mod tests {
                 assert!(from[1] - from[0] < REST + STRETCH + 0.1, "{turn} {n}: {from:?}");
             }
         }
+    }
+
+    #[test]
+    fn resource_limits_ui_helpers_format_and_merge() {
+        assert_eq!(
+            parse_extra_procs("OneDrive.Sync.Service.exe, FileCoAuth.exe，onedrive.sync.service.exe\nHelper.exe"),
+            vec!["OneDrive.Sync.Service.exe", "FileCoAuth.exe", "Helper.exe"]
+        );
+
+        let topo = CpuTopology::from_cores(
+            0xffff,
+            &[
+                limits::CoreInfo { mask: 0x00ff, efficiency_class: 1 },
+                limits::CoreInfo { mask: 0xff00, efficiency_class: 0 },
+            ],
+            1,
+        );
+        core::set_english(false);
+        assert!(bg_saver_summary(&topo).contains("CPU 15"));
+        let bg = ResourceLimits { preset: LimitPreset::BackgroundSaver, ..Default::default() };
+        assert_eq!(limits_row_summary(&bg, &topo).as_deref(), Some("后台节能 · 单核"));
+        let tip = limits_row_tooltip(&bg, &topo, None);
+        assert!(tip.contains("进程优先级") && tip.contains("效率模式") && tip.contains("CPU 15"));
+
+        let none = ResourceLimits::default();
+        assert_eq!(limits_row_summary(&none, &topo), None);
+
+        let (m1, t1) = format_save_limit_toast("OneDrive", SaveLimitAction::Apply, 2, 0, 0);
+        assert!(m1.contains("2") && t1 == Tone::Green);
+        let (m2, t2) = format_save_limit_toast("App", SaveLimitAction::Apply, 1, 1, 0);
+        assert!(m2.contains("管理员") && t2 == Tone::Yellow);
+        let (m3, t3) = format_save_limit_toast("OneDrive", SaveLimitAction::Restore, 0, 0, 2);
+        assert!(m3.contains("恢复") && t3 == Tone::Green);
+        let (m4, t4) = format_save_limit_toast("OneDrive", SaveLimitAction::Apply, 0, 0, 0);
+        assert!(m4.contains("启动时生效") && t4 == Tone::Green);
+
+        // Auditor #2: bare-name `.exe` normalization & preserving unrelated full-path entries sharing a Group 2 basename.
+        assert_eq!(norm_bare_exe("FileCoAuth"), "filecoauth.exe");
+        assert_eq!(norm_bare_exe("FileCoAuth.EXE"), "filecoauth.exe");
+        let scan = limits::RelatedScanResult {
+            install_dir_companions: vec![limits::DetectedProcess {
+                pid: 100,
+                create_time: 10,
+                name: "FileCoAuth.exe".into(),
+                path: Some(r"C:\Program Files\App\FileCoAuth.exe".into()),
+                rel_path: Some("FileCoAuth.exe".into()),
+                depth: 0,
+            }],
+            newly_appeared_other: vec![limits::DetectedProcess {
+                pid: 200,
+                create_time: 20,
+                name: "NotesSync.exe".into(),
+                path: Some(r"C:\Program Files\Notes\NotesSync.exe".into()),
+                rel_path: None,
+                depth: 0,
+            }],
+            ..Default::default()
+        };
+        let existing = vec![
+            r"D:\Other\FileCoAuth.exe".to_string(),
+            "FileCoAuth".to_string(),
+            "ManualHelper.exe".to_string(),
+        ];
+        // Unchecked FileCoAuth in Group 2 must drop bare "FileCoAuth" while preserving full path D:\Other\FileCoAuth.exe!
+        let applied = apply_detect_extras(&existing, &scan, false, &HashSet::new(), &HashMap::new());
+        assert_eq!(applied, vec![r"D:\Other\FileCoAuth.exe", "ManualHelper.exe"]);
+        // Checked FileCoAuth (matched via norm_bare_exe) re-adds canonical "FileCoAuth.exe" without touching D:\Other\FileCoAuth.exe.
+        let checked = HashSet::from([norm_bare_exe("FileCoAuth")]);
+        let applied2 = apply_detect_extras(&existing, &scan, false, &checked, &HashMap::new());
+        assert_eq!(applied2, vec![r"D:\Other\FileCoAuth.exe", "ManualHelper.exe", "FileCoAuth.exe"]);
+
+        // Path cleanup, unsaved draft isolation on Detect launch, and disable-restore toast helpers.
+        assert_eq!(clean_editor_path("  \"C:\\Program Files\\App\\App.exe\"  "), r"C:\Program Files\App\App.exe");
+        let mut orig_it = ManagedItem::new("App", Target { kind: TargetKind::Exe, path: r"C:\App\app.exe".into(), args: String::new(), work_dir: String::new(), ps_bypass: false, use_pwsh: false });
+        orig_it.limits.preset = LimitPreset::BackgroundSaver;
+        assert_eq!(detect_launch_limits(true, &orig_it).preset, LimitPreset::None);
+        assert_eq!(detect_launch_limits(false, &orig_it).preset, LimitPreset::BackgroundSaver);
+        assert!(format_disable_restore_toast("App", 0, 0).is_none());
+        let (dm1, dt1) = format_disable_restore_toast("App", 0, 2).unwrap();
+        assert!(dm1.contains("2") && dt1 == Tone::Green);
+        let (dm2, dt2) = format_disable_restore_toast("App", 1, 1).unwrap();
+        assert!(dm2.contains("管理员") && dt2 == Tone::Yellow);
     }
 }

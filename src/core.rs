@@ -508,6 +508,8 @@ pub mod procs {
     #[derive(Debug, Clone)]
     pub struct Proc {
         pub pid: u32,
+        pub ppid: u32,
+        pub create_time: i64,
         pub name: String,
         pub path: Option<String>,
     }
@@ -517,13 +519,23 @@ pub mod procs {
     }
 
     fn open_path(pid: u32) -> windows::core::Result<String> {
+        use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
         unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
-            let mut buf = vec![0u16; 1024];
-            let mut n = buf.len() as u32;
-            let r = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut n);
+            let mut cap = 1024usize;
+            let res = loop {
+                let mut buf = vec![0u16; cap];
+                let mut n = buf.len() as u32;
+                match QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut n) {
+                    Ok(()) => break Ok(String::from_utf16_lossy(&buf[..n as usize])),
+                    Err(e) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() && cap < 32_768 => {
+                        cap = (cap * 2).min(32_768);
+                    }
+                    Err(e) => break Err(e),
+                }
+            };
             let _ = CloseHandle(h);
-            r.map(|_| String::from_utf16_lossy(&buf[..n as usize]))
+            res
         }
     }
 
@@ -553,33 +565,67 @@ pub mod procs {
     pub fn in_session_checked() -> Result<Vec<Proc>, String> {
         let sid = session::current_id();
         let mut size = 1usize << 20;
+        let spi_size = std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>();
+        let spi_align = std::mem::align_of::<SYSTEM_PROCESS_INFORMATION>();
         for _ in 0..8 {
-            // u64 keeps the entries aligned.
-            let mut buf = vec![0u64; size / 8];
+            // Round UP to whole u64 slots so the backing allocation is ALWAYS >= the length passed to NT.
+            let mut buf = vec![0u64; size.div_ceil(8)];
+            let buf_bytes = buf.len() * 8;
+            let Ok(buf_len_u32) = u32::try_from(buf_bytes) else {
+                return Err("process list buffer too large".into());
+            };
             let mut need = 0u32;
-            let r = unsafe { NtQuerySystemInformation(SystemProcessInformation, buf.as_mut_ptr() as _, size as u32, &mut need) };
+            let r = unsafe { NtQuerySystemInformation(SystemProcessInformation, buf.as_mut_ptr() as _, buf_len_u32, &mut need) };
             if r == STATUS_INFO_LENGTH_MISMATCH {
                 // More processes may start before the next try.
-                size = (need as usize).max(size) + (256 << 10);
+                size = (need as usize).max(buf_bytes).saturating_add(256 << 10);
                 continue;
             }
             r.ok().map_err(|e| format!("process list: {e}"))?;
+            let valid_bytes = if need > 0 { (need as usize).min(buf_bytes) } else { buf_bytes };
+            let base_ptr = buf.as_ptr() as *const u8;
+            let base_addr = base_ptr as usize;
+            let end_addr = base_addr.checked_add(valid_bytes).ok_or("process list address overflow")?;
             let mut out = vec![];
             let mut at = 0usize;
             loop {
-                if at + std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>() > size {
+                if at % spi_align != 0 {
+                    return Err("process list entry misaligned".into());
+                }
+                if at.checked_add(spi_size).is_none_or(|end| end > valid_bytes) {
                     return Err("process list cut short".into());
                 }
-                // SAFETY: inside the buffer (checked above); the name points into the same buffer, or is null for the idle process.
-                let e = unsafe { &*((buf.as_ptr() as *const u8).add(at) as *const SYSTEM_PROCESS_INFORMATION) };
+                // SAFETY: `at` is aligned to `align_of::<SYSTEM_PROCESS_INFORMATION>()` and `at + spi_size <= valid_bytes <= buf_bytes`.
+                let e = unsafe { &*(base_ptr.add(at) as *const SYSTEM_PROCESS_INFORMATION) };
                 if e.SessionId == sid && !e.ImageName.Buffer.is_null() {
-                    let name = unsafe { std::slice::from_raw_parts(e.ImageName.Buffer.0, e.ImageName.Length as usize / 2) };
-                    out.push(Proc { pid: e.UniqueProcessId.0 as usize as u32, name: String::from_utf16_lossy(name), path: None });
+                    let img_addr = e.ImageName.Buffer.0 as usize;
+                    let img_bytes = e.ImageName.Length as usize;
+                    if img_addr % 2 != 0
+                        || img_bytes % 2 != 0
+                        || img_addr < base_addr
+                        || img_addr.checked_add(img_bytes).is_none_or(|e_end| e_end > end_addr)
+                    {
+                        return Err("process list image name out of bounds".into());
+                    }
+                    // SAFETY: aligned to 2 bytes, even byte length, and strictly inside `[base_addr, end_addr)`.
+                    let name = unsafe { std::slice::from_raw_parts(e.ImageName.Buffer.0, img_bytes / 2) };
+                    // In Windows SYSTEM_PROCESS_INFORMATION (winternl.h / ntddk.h):
+                    // - CreateTime (LARGE_INTEGER, 100ns FILETIME ticks) sits at byte offset 0x20 == Reserved1[24..32].
+                    // - InheritedFromUniqueProcessId (HANDLE) sits immediately after UniqueProcessId == Reserved2.
+                    let create_time = i64::from_le_bytes(e.Reserved1[24..32].try_into().unwrap());
+                    let ppid = e.Reserved2 as usize as u32;
+                    out.push(Proc {
+                        pid: e.UniqueProcessId.0 as usize as u32,
+                        ppid,
+                        create_time,
+                        name: String::from_utf16_lossy(name),
+                        path: None,
+                    });
                 }
                 if e.NextEntryOffset == 0 {
                     return Ok(out);
                 }
-                at += e.NextEntryOffset as usize;
+                at = at.checked_add(e.NextEntryOffset as usize).ok_or("process list offset overflow")?;
             }
         }
         Err("process list keeps growing".into())
@@ -592,7 +638,14 @@ pub mod procs {
     ];
 
     pub fn is_generic_host(exe: &str) -> bool {
-        let f = Path::new(exe).file_name().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let trimmed = exe.trim().trim_matches('"').trim().trim_end_matches(['\\', '/']);
+        let mut f = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim().to_lowercase();
+        if f.is_empty() {
+            return false;
+        }
+        if !f.ends_with(".exe") {
+            f.push_str(".exe");
+        }
         GENERIC_HOSTS.contains(&f.as_str())
     }
 
@@ -647,7 +700,11 @@ pub mod procs {
         use windows::Win32::Storage::FileSystem::GetLongPathNameW;
         let w = wide(p);
         let mut buf = vec![0u16; 1024];
-        let n = unsafe { GetLongPathNameW(windows::core::PCWSTR(w.as_ptr()), Some(&mut buf)) } as usize;
+        let mut n = unsafe { GetLongPathNameW(windows::core::PCWSTR(w.as_ptr()), Some(&mut buf)) } as usize;
+        if n >= buf.len() && n <= 32_768 {
+            buf.resize(n, 0);
+            n = unsafe { GetLongPathNameW(windows::core::PCWSTR(w.as_ptr()), Some(&mut buf)) } as usize;
+        }
         let s = if n > 0 && n < buf.len() { String::from_utf16_lossy(&buf[..n]) } else { p.to_string() };
         s.replace('/', "\\").to_lowercase()
     }
@@ -724,6 +781,51 @@ mod tests {
         let all = procs::in_session_checked().unwrap();
         assert!(all.iter().any(|p| p.pid == std::process::id()));
         assert!(all.iter().all(|p| !p.name.eq_ignore_ascii_case("services.exe")));
+    }
+
+    #[test]
+    fn in_session_checked_extracts_exact_ppid_and_create_time() {
+        use windows::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+        let my_pid = std::process::id();
+        let all = procs::in_session_checked().unwrap();
+        let me = all.iter().find(|p| p.pid == my_pid).expect("current process missing from session list");
+
+        // Cross-check CreateTime against GetProcessTimes(GetCurrentProcess()).
+        let mut c = FILETIME::default();
+        let mut e = FILETIME::default();
+        let mut k = FILETIME::default();
+        let mut u = FILETIME::default();
+        unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u).unwrap() };
+        let expected_ct = ((c.dwHighDateTime as i64) << 32) | (c.dwLowDateTime as i64);
+        assert_eq!(me.create_time, expected_ct, "SYSTEM_PROCESS_INFORMATION CreateTime mismatch");
+        assert!(me.create_time > 0);
+
+        // Cross-check InheritedFromUniqueProcessId against ToolHelp32 th32ParentProcessID.
+        let expected_ppid = unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).unwrap();
+            let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut found = None;
+            if Process32FirstW(snap, &mut pe).is_ok() {
+                loop {
+                    if pe.th32ProcessID == my_pid {
+                        found = Some(pe.th32ParentProcessID);
+                        break;
+                    }
+                    if Process32NextW(snap, &mut pe).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+            found.expect("current process missing from ToolHelp32 snapshot")
+        };
+        assert_eq!(me.ppid, expected_ppid, "SYSTEM_PROCESS_INFORMATION ppid mismatch");
+        assert!(me.ppid > 0);
     }
 }
 

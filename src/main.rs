@@ -7,6 +7,7 @@ pub mod core;
 pub mod elevate;
 pub mod icon;
 pub mod inventory;
+pub mod limits;
 pub mod orchestrate;
 pub mod scripts;
 pub mod selftest;
@@ -30,7 +31,8 @@ fn usage() -> &'static str {
   logonloom                 托盘（已在运行则打开管理窗口） / tray
   logonloom --autostart     登录任务用：按编排启动后留在托盘 / used by the logon task
   logonloom --launch-managed [名字...]  立即按编排启动 / launch managed items now
-  logonloom --check         只读检查：程序是否在运行、是否就绪、登录任务（不启动任何东西） / read-only health check
+  logonloom --check [--json]  只读检查：程序是否在运行、是否就绪、资源限制与登录任务（不启动任何东西） / read-only health check
+  logonloom --apply-limits [名字...] [--json]  立即对运行中的已纳管程序应用资源限制（不启动新程序） / apply limits to running managed apps
   logonloom --ui            只打开管理窗口 / open the window only
   logonloom --scan [--json] [--verify]  列出所有自启项 / list autostart entries
   logonloom --install-task | --uninstall-task [--force]
@@ -94,7 +96,11 @@ fn main() {
         }
         "--check" => {
             core::attach_console();
-            cli_check()
+            cli_check(args[1..].iter().any(|a| a == "--json"))
+        }
+        "--apply-limits" => {
+            core::attach_console();
+            cli_apply_limits(&args[1..])
         }
         "--auto-update" => {
             core::attach_console();
@@ -104,8 +110,26 @@ fn main() {
             })
         }
         "--sleep" => {
-            // Harmless long-running stand-in used by the self-test.
-            std::thread::sleep(std::time::Duration::from_secs(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(5)));
+            // Harmless long-running stand-in used by the self-test (optionally spawns one child in the same Job).
+            let secs = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(5);
+            let mut child = if args.iter().any(|a| a == "--spawn-child") {
+                use std::os::windows::process::CommandExt;
+                std::process::Command::new(paths::exe())
+                    .args(["--sleep", &secs.to_string()])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(0x0800_0000)
+                    .spawn()
+                    .ok()
+            } else {
+                None
+            };
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            if let Some(ref mut c) = child {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
             0
         }
         "--make-icon" => {
@@ -134,66 +158,277 @@ fn main() {
 }
 
 /// Read-only: nothing is launched or changed.
-fn cli_check() -> i32 {
+fn cli_check(json: bool) -> i32 {
     use orchestrate::{Checker, Launcher};
+    use serde::Serialize;
+
+    #[derive(Serialize)]
+    struct ReadyCheckJson {
+        condition: String,
+        ok: bool,
+        detail: String,
+    }
+    #[derive(Serialize)]
+    struct CheckItemJson {
+        id: String,
+        name: String,
+        enabled: bool,
+        pending: bool,
+        running: bool,
+        running_pid: Option<u32>,
+        windows_entry: String,
+        ready_checks: Vec<ReadyCheckJson>,
+        limits: Option<limits::ItemLimitsCheckJson>,
+    }
+    #[derive(Serialize)]
+    struct CheckScriptJson {
+        name: String,
+        state: String,
+        detail: String,
+    }
+    #[derive(Serialize)]
+    struct CheckReportJson {
+        version: String,
+        logon_task_ok: bool,
+        logon_task_problem: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        config_error: Option<String>,
+        cpu_topology: limits::TopologyJson,
+        items: Vec<CheckItemJson>,
+        scripts: Vec<CheckScriptJson>,
+    }
+
+    let topo = limits::topology();
     let mut bad = false;
+    let mut config_error = None;
+    let mut items_json: Vec<CheckItemJson> = vec![];
+
     match orchestrate::ManagedConfig::try_load() {
         Err(e) => {
-            println!("config: {e}");
+            if !json {
+                println!("config: {e}");
+            }
+            config_error = Some(e);
             bad = true;
         }
         Ok(m) => {
+            let limits_map = limits::inspect_config_limits(&m, None).unwrap_or_default();
             for it in &m.items {
-                let known = !it.running_match.trim().is_empty() || it.target.kind == orchestrate::TargetKind::Task || orchestrate::resolve_exe(&it.target).is_some_and(|x| !core::procs::is_generic_host(&x));
-                let run = match orchestrate::SilentLauncher.find_running(it) {
-                    Ok(Some((pid, path))) => format!("running pid {pid}  {path}"),
-                    Ok(None) if !known => "cannot be recognised (a script; add a match rule)".into(),
+                let known = !it.running_match.trim().is_empty()
+                    || it.target.kind == orchestrate::TargetKind::Task
+                    || orchestrate::resolve_exe(&it.target).is_some_and(|x| !core::procs::is_generic_host(&x));
+                let (running, running_pid, run_text) = match orchestrate::SilentLauncher.find_running(it) {
+                    Ok(Some((pid, path))) => (true, (pid != 0).then_some(pid), format!("running pid {pid}  {path}")),
+                    Ok(None) if !known => (false, None, "cannot be recognised (a script; add a match rule)".into()),
                     Ok(None) => {
                         // A task may simply have finished.
                         bad |= it.enabled && it.target.kind != orchestrate::TargetKind::Task;
-                        "not running".into()
+                        (false, None, "not running".into())
                     }
                     Err(e) => {
                         bad |= it.enabled;
-                        format!("unknown: {e}")
+                        (false, None, format!("unknown: {e}"))
                     }
                 };
-                let win = match it.origin.as_ref().map(|o| changes::read_like(&o.original)) {
-                    None => "custom item".into(),
+                let (win_code, win_text) = match it.origin.as_ref().map(|o| changes::read_like(&o.original)) {
+                    None => ("custom".to_string(), "custom item".to_string()),
                     Some(Ok(s)) if s.is_enabled() => {
                         bad |= it.enabled;
-                        "Windows entry ON (would start twice)".into()
+                        ("on".to_string(), "Windows entry ON (would start twice)".to_string())
                     }
-                    Some(Ok(_)) => "Windows entry off".to_string(),
+                    Some(Ok(_)) => ("off".to_string(), "Windows entry off".to_string()),
                     Some(Err(e)) => {
                         bad = true;
-                        format!("Windows entry unreadable: {e}")
+                        ("unreadable".to_string(), format!("Windows entry unreadable: {e}"))
                     }
                 };
                 bad |= it.pending;
-                println!("{}  enabled={} pending={}  {run}  |  {win}", it.name, it.enabled, it.pending);
+                if !json {
+                    println!("{}  enabled={} pending={}  {run_text}  |  {win_text}", it.name, it.enabled, it.pending);
+                }
+                let mut ready_checks = vec![];
                 for c in &it.ready_when {
                     let (ok, d) = orchestrate::NetChecker.check(c, std::time::Duration::from_secs(8));
                     bad |= !ok && it.enabled;
-                    println!("  {} {c}  {d}", if ok { "ok  " } else { "FAIL" });
+                    if !json {
+                        println!("  {} {c}  {d}", if ok { "ok  " } else { "FAIL" });
+                    }
+                    ready_checks.push(ReadyCheckJson {
+                        condition: c.to_string(),
+                        ok,
+                        detail: d,
+                    });
+                }
+                let item_limits = limits_map.get(&it.id).cloned();
+                if !json && it.limits.preset != limits::LimitPreset::None {
+                    let summary = limits::format_summary_line(&it.limits, topo);
+                    if let Some(ref info) = item_limits {
+                        let total = info.matched_processes.len();
+                        let ok_n = info.matched_processes.iter().filter(|p| p.compliant).count();
+                        let denied_n = info.matched_processes.iter().filter(|p| p.access_denied).count();
+                        println!("  limits: {summary}  ({total} matched, {ok_n} compliant, {denied_n} access_denied)");
+                    } else {
+                        println!("  limits: {summary}");
+                    }
+                }
+                if json {
+                    items_json.push(CheckItemJson {
+                        id: it.id.clone(),
+                        name: it.name.clone(),
+                        enabled: it.enabled,
+                        pending: it.pending,
+                        running,
+                        running_pid,
+                        windows_entry: win_code,
+                        ready_checks,
+                        limits: item_limits,
+                    });
                 }
             }
         }
     }
+
     // Only told: a script that failed says nothing about the startup plan.
     let notes = scripts::Notes::load();
+    let mut scripts_json = vec![];
     for s in scripts::Config::load().scripts {
         let r = scripts::look(&s, &notes);
-        println!("script {}  {:?}  {}", s.name, r.state, r.detail.replace('\n', " "));
-    }
-    match takeover::self_task_problem() {
-        None => println!("logon task: ok"),
-        Some(p) => {
-            println!("logon task: {p}");
-            bad = true;
+        let detail = r.detail.replace('\n', " ");
+        if !json {
+            println!("script {}  {:?}  {}", s.name, r.state, detail);
+        } else {
+            scripts_json.push(CheckScriptJson {
+                name: s.name,
+                state: format!("{:?}", r.state),
+                detail,
+            });
         }
     }
+
+    let logon_task_problem = takeover::self_task_problem();
+    let logon_task_ok = logon_task_problem.is_none();
+    if let Some(ref p) = logon_task_problem {
+        bad = true;
+        if !json {
+            println!("logon task: {p}");
+        }
+    } else if !json {
+        println!("logon task: ok");
+    }
+
+    if json {
+        let report = CheckReportJson {
+            version: VERSION.to_string(),
+            logon_task_ok,
+            logon_task_problem,
+            config_error,
+            cpu_topology: limits::TopologyJson::from_topology(topo),
+            items: items_json,
+            scripts: scripts_json,
+        };
+        println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+    }
     if bad { 2 } else { 0 }
+}
+
+/// Apply configured resource limits to currently running processes of managed items (never launches apps).
+fn cli_apply_limits(a: &[String]) -> i32 {
+    use serde::Serialize;
+
+    #[derive(Serialize)]
+    struct ApplyErrorJson {
+        ok: bool,
+        error: String,
+    }
+    #[derive(Serialize)]
+    struct ApplyOutputJson {
+        version: String,
+        ok: bool,
+        items: Vec<limits::ItemApplyReport>,
+    }
+
+    let json = a.iter().any(|x| x == "--json");
+    let fail = |msg: String| -> i32 {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&ApplyErrorJson { ok: false, error: msg }).unwrap_or_default());
+        } else {
+            eprintln!("{msg}");
+        }
+        1
+    };
+
+    if elevate::raised() {
+        return fail(tray::raised_text().into());
+    }
+
+    let m = match orchestrate::ManagedConfig::try_load() {
+        Ok(m) => m,
+        Err(e) => return fail(e),
+    };
+
+    let names: Vec<&String> = a.iter().filter(|x| x.as_str() != "--json").collect();
+    let only_ids: Option<std::collections::HashSet<String>> = if names.is_empty() {
+        None
+    } else {
+        let mut set = std::collections::HashSet::new();
+        for k in names {
+            match m.resolve(k) {
+                Some(it) => {
+                    set.insert(it.id.clone());
+                }
+                None => return fail(format!("no managed item '{k}'")),
+            }
+        }
+        Some(set)
+    };
+
+    // Coordinate with any running resident tray BEFORE applying so it can update/widen tracking Job
+    // Object limits first (preventing ERROR_INVALID_PARAMETER on SetProcessAffinityMask).
+    let has_tray = tray::find_tray().is_some();
+    if has_tray {
+        limits::notify_tray_limits_changed();
+        std::thread::sleep(std::time::Duration::from_millis(180));
+    }
+
+    let mut cache = limits::PathCache::new();
+    let mut reports = match limits::apply_config_limits(&m, only_ids.as_ref(), None, &mut cache) {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+
+    // If a resident tray was still mid-update and any process failed, retry once after a short pause.
+    if has_tray && reports.iter().any(|r| r.failed > 0) {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if let Ok(retry) = limits::apply_config_limits(&m, only_ids.as_ref(), None, &mut cache) {
+            reports = retry;
+        }
+    }
+
+    // Wake the resident tray for the same root/test dir so its state stays synchronized.
+    limits::notify_tray_limits_changed();
+
+    let any_failed = reports.iter().any(|r| r.failed > 0);
+    if json {
+        let out = ApplyOutputJson {
+            version: VERSION.to_string(),
+            ok: !any_failed,
+            items: reports,
+        };
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    } else if reports.is_empty() {
+        println!("no enabled managed items with effective resource limits");
+    } else {
+        for r in &reports {
+            println!(
+                "{}  preset={:?}  applied={} already_compliant={} access_denied={} failed={}",
+                r.name, r.preset, r.applied, r.already_compliant, r.access_denied, r.failed
+            );
+            for p in &r.processes {
+                println!("  pid {}  {}  ({:?}) -> {:?}", p.pid, p.name, p.match_reason, p.outcome);
+            }
+        }
+    }
+    if any_failed { 2 } else { 0 }
 }
 
 fn report(r: Result<(), String>) -> i32 {

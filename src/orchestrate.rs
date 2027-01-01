@@ -213,6 +213,9 @@ pub struct ManagedItem {
     /// Which way a pending item was going: true = being handed back to Windows.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub releasing: bool,
+    /// Optional native Windows process resource limits (v0.7.0, omitted when default for v0.6.1 compatibility).
+    #[serde(default, skip_serializing_if = "crate::limits::ResourceLimits::is_default")]
+    pub limits: crate::limits::ResourceLimits,
 }
 fn yes() -> bool { true }
 fn default_timeout() -> u32 { 120 }
@@ -231,6 +234,7 @@ impl ManagedItem {
             id: core::new_id()[..12].to_string(), name: name.into(), enabled: true, group: Group::Medium, order: 0, delay_seconds: 0, target,
             skip_if_running: true, running_match: String::new(), depends_on: vec![], wait_for: vec![], ready_when: vec![], timeout_seconds: 120,
             auto_reclaim: false, origin: None, notes: String::new(), pending: false, releasing: false,
+            limits: crate::limits::ResourceLimits::default(),
         }
     }
 }
@@ -313,6 +317,7 @@ impl ManagedConfig {
             if it.target.path.trim().is_empty() {
                 errs.push(tf!("请输入“{}”的路径。", "Enter a path for “{}”.", it.name));
             }
+            errs.extend(it.limits.validate(&it.name));
         }
         if let Some(cycle) = self.find_cycle() {
             errs.push(tf!("应用之间存在循环依赖：{}", "Apps depend on each other in a loop: {}", cycle.join(" → ")));
@@ -405,6 +410,9 @@ pub trait Launcher: Send + Sync {
     fn windows_started(&self, _item: &ManagedItem) -> bool {
         false
     }
+    /// Apply configured resource limits after an item is running (Started / AlreadyRunning / Ready)
+    /// and trigger tray burst follow-up sweeps (`+5s`, `+15s`, `+45s`). No-op for FakeLauncher.
+    fn apply_limits_after(&self, _item: &ManagedItem, _pid: Option<u32>) {}
 }
 
 pub trait Checker: Send + Sync {
@@ -483,8 +491,20 @@ impl Launcher for SilentLauncher {
         procs::find_running_checked(&m).map(|o| o.map(|p| (p.pid, p.path.unwrap_or(p.name))))
     }
 
+    fn apply_limits_after(&self, item: &ManagedItem, pid: Option<u32>) {
+        if item.limits.resolve(crate::limits::topology()).is_none() {
+            return;
+        }
+        let jobs = crate::limits::is_job_owner_active().then_some(crate::limits::global_jobs());
+        crate::limits::apply_for_launched_item(item, pid, jobs);
+        // Schedule tray burst rescans at +5s, +15s, +45s to catch delayed companion processes.
+        crate::limits::notify_tray_launch_burst();
+    }
+
     fn launch(&self, item: &ManagedItem) -> Result<Launched, String> {
         let t = &item.target;
+        let policy = item.limits.resolve(crate::limits::topology());
+        let inc_children = item.limits.include_children;
         match t.kind {
             TargetKind::Task => {
                 tasks::run_safely(&t.path)?;
@@ -497,21 +517,31 @@ impl Launcher for SilentLauncher {
                     Some(li) if !li.target.is_empty() && Path::new(&li.target).is_file() => {
                         let args = format!("{} {}", li.args, t.args).trim().to_string();
                         let wd = if !t.work_dir.is_empty() { t.work_dir.clone() } else { li.work_dir };
-                        start_file(&li.target, &args, &wd, t)
+                        start_file(&li.target, &args, &wd, t, &item.id, policy.as_ref(), inc_children)
                     }
                     _ => shell_open(&lnk),
                 }
             }
-            _ => start_file(&expand_env(&t.path), &t.args, &t.work_dir, t),
+            _ => start_file(&expand_env(&t.path), &t.args, &t.work_dir, t, &item.id, policy.as_ref(), inc_children),
         }
     }
 }
 
-fn start_file(file: &str, args: &str, work_dir: &str, t: &Target) -> Result<Launched, String> {
+fn start_file(
+    file: &str,
+    args: &str,
+    work_dir: &str,
+    t: &Target,
+    item_id: &str,
+    policy: Option<&crate::limits::EffectivePolicy>,
+    include_children: bool,
+) -> Result<Launched, String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    let file = file.trim().trim_matches('"').trim();
+    let work_dir = work_dir.trim().trim_matches('"').trim();
     let ext = Path::new(file).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let sys = core::system_dir();
     let (exe, full): (String, String) = match ext.as_str() {
@@ -530,6 +560,9 @@ fn start_file(file: &str, args: &str, work_dir: &str, t: &Target) -> Result<Laun
     let mut wd = if work_dir.trim().is_empty() { String::new() } else { expand_env(work_dir) };
     if wd.is_empty() || !Path::new(&wd).is_dir() {
         wd = Path::new(file).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+    }
+    if let Some(pol) = policy {
+        return spawn_with_limits(&exe, &full, &wd, item_id, pol, include_children, &ext);
     }
     let spawn = |flags: u32| {
         let mut c = std::process::Command::new(&exe);
@@ -558,6 +591,155 @@ fn start_file(file: &str, args: &str, work_dir: &str, t: &Target) -> Result<Laun
         Err(e) if e.raw_os_error() == Some(740) => Err(crate::core::t("此应用需要管理员权限。请创建以最高权限运行的计划任务，然后将类型改为“计划任务”。", "This app needs administrator rights. Create a scheduled task that runs with highest privileges, then change the type to Scheduled task.").into()),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// Whether `spawn_with_limits` should attach a non-killing tracking Job Object to the launched process.
+fn should_attach_tracking_job(include_children: bool, job_owner_active: bool) -> bool {
+    include_children && job_owner_active
+}
+
+/// Spawn a managed executable suspended via `CreateProcessW`, attach a non-killing tracking Job Object
+/// (when running under a long-lived job owner such as the tray) + apply 4-layer limits before instruction 0,
+/// and `ResumeThread`. RAII guarantees no leaked handles and no orphaned suspended process on any error path.
+fn spawn_with_limits(
+    exe: &str,
+    full_args: &str,
+    work_dir: &str,
+    item_id: &str,
+    policy: &crate::limits::EffectivePolicy,
+    include_children: bool,
+    ext: &str,
+) -> Result<Launched, String> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ELEVATION_REQUIRED, HANDLE};
+    use windows::Win32::System::Threading::{
+        CreateProcessW, ResumeThread, TerminateProcess, CREATE_BREAKAWAY_FROM_JOB,
+        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_CREATION_FLAGS,
+        PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    struct SuspendedGuard {
+        h_proc: HANDLE,
+        h_thread: HANDLE,
+        resumed: bool,
+    }
+    impl Drop for SuspendedGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.resumed && !self.h_proc.is_invalid() && !self.h_proc.0.is_null() {
+                    let _ = TerminateProcess(self.h_proc, 1);
+                }
+                if !self.h_thread.is_invalid() && !self.h_thread.0.is_null() {
+                    let _ = CloseHandle(self.h_thread);
+                }
+                if !self.h_proc.is_invalid() && !self.h_proc.0.is_null() {
+                    let _ = CloseHandle(self.h_proc);
+                }
+            }
+        }
+    }
+
+    let exe = exe.trim().trim_matches('"').trim();
+    let cmd_str = if full_args.is_empty() {
+        core::quote(exe)
+    } else {
+        format!("{} {full_args}", core::quote(exe))
+    };
+    // Passing non-null lpApplicationName skips PATH search and `.exe` suffix resolution;
+    // pass it only when `exe` is an explicit existing file path, otherwise pass null with quoted lpCommandLine.
+    let use_app_name = exe.contains(['\\', '/']) && Path::new(exe).is_file();
+    let app_w = use_app_name.then(|| core::wide(exe));
+    let wd_w = Path::new(work_dir).is_dir().then(|| core::wide(work_dir));
+
+    let try_create = |flags: PROCESS_CREATION_FLAGS| -> windows::core::Result<PROCESS_INFORMATION> {
+        // Fresh mutable buffer on each attempt because CreateProcessW may modify lpCommandLine in place.
+        let mut cmd_w = core::wide(&cmd_str);
+        let si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        unsafe {
+            CreateProcessW(
+                app_w.as_ref().map_or(PCWSTR::null(), |w| PCWSTR(w.as_ptr())),
+                Some(PWSTR(cmd_w.as_mut_ptr())),
+                None,
+                None,
+                false,
+                flags,
+                None,
+                wd_w.as_ref().map_or(PCWSTR::null(), |w| PCWSTR(w.as_ptr())),
+                &si,
+                &mut pi,
+            )?;
+        }
+        Ok(pi)
+    };
+
+    let elev_msg = || -> String {
+        crate::core::t(
+            "此应用需要管理员权限。请创建以最高权限运行的计划任务，然后将类型改为“计划任务”。",
+            "This app needs administrator rights. Create a scheduled task that runs with highest privileges, then change the type to Scheduled task.",
+        )
+        .into()
+    };
+
+    let base_flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED;
+    let pi = match try_create(base_flags | CREATE_BREAKAWAY_FROM_JOB) {
+        Ok(pi) => pi,
+        Err(e) if e.code() == ERROR_ELEVATION_REQUIRED.to_hresult() => return Err(elev_msg()),
+        Err(e) => match job_kills_children() {
+            Some(true) => {
+                return Err(tf!(
+                    "LogonLoom 所在的作业对象会在退出时结束子进程，且不允许脱离；为保护程序不启动（{}）",
+                    "LogonLoom runs in a kill-on-close job that forbids breakaway; not starting ({})",
+                    e
+                ));
+            }
+            _ => match try_create(base_flags) {
+                Ok(pi) => pi,
+                Err(e2) if e2.code() == ERROR_ELEVATION_REQUIRED.to_hresult() => return Err(elev_msg()),
+                Err(e2) => return Err(e2.to_string()),
+            },
+        },
+    };
+
+    let mut guard = SuspendedGuard {
+        h_proc: pi.hProcess,
+        h_thread: pi.hThread,
+        resumed: false,
+    };
+
+    // Attach non-killing Job Object ONLY when `include_children` is enabled AND this process owns a
+    // long-lived JobRegistry (tray / selftest), so `include_children=false` never forces Job limits
+    // onto children and short-lived CLI processes never abandon an un-clearable Job handle on exit.
+    if should_attach_tracking_job(include_children, crate::limits::is_job_owner_active()) {
+        match crate::limits::create_tracking_job(policy) {
+            Ok(job) => match crate::limits::assign_handle_to_job(&job, guard.h_proc) {
+                Ok(()) => crate::limits::global_jobs().register(item_id, job),
+                Err(e) => core::log(format!("limits: AssignProcessToJobObject failed for {item_id} (continuing directly): {e}")),
+            },
+            Err(e) => core::log(format!("limits: create_tracking_job failed for {item_id} (continuing directly): {e}")),
+        }
+    }
+
+    // Apply all 4 layers (EcoQoS, IoPriority, plus Priority/Affinity if not already set via Job) before ResumeThread.
+    let outcome = crate::limits::apply_to_handle(guard.h_proc, policy);
+    if matches!(outcome, crate::limits::ApplyOutcome::Failed(_)) {
+        core::log(format!("limits: pre-resume apply on {item_id} pid {} -> {outcome:?}", pi.dwProcessId));
+    }
+
+    let prev_suspend = unsafe { ResumeThread(guard.h_thread) };
+    if prev_suspend == u32::MAX {
+        let err = windows::core::Error::from_thread();
+        return Err(format!("ResumeThread failed: {err}"));
+    }
+    guard.resumed = true;
+
+    Ok(Launched {
+        pid: Some(pi.dwProcessId),
+        how: if ext.is_empty() || ext == "exe" { "exe".into() } else { format!(".{ext}") },
+    })
 }
 
 /// Some(true) when this process is in a job that kills its processes on close. None = not in a job / unknown.
@@ -1070,6 +1252,7 @@ impl Coordinator {
                 Ok(Some((pid, path))) => {
                     self.step_aside(it);
                     self.emit(it, ItemState::AlreadyRunning, path, (pid != 0).then_some(pid));
+                    self.launcher.apply_limits_after(it, (pid != 0).then_some(pid));
                     return self.readiness(it, timeout);
                 }
                 Ok(None) => {}
@@ -1143,6 +1326,7 @@ impl Coordinator {
                     drop(lock);
                     self.give_slot();
                     self.emit(it, ItemState::AlreadyRunning, path, (pid != 0).then_some(pid));
+                    self.launcher.apply_limits_after(it, (pid != 0).then_some(pid));
                     return Settled(self.readiness(it, timeout));
                 }
                 Ok(None) => {}
@@ -1176,7 +1360,10 @@ impl Coordinator {
         drop(lock);
         self.give_slot();
         match r {
-            Ok(l) => self.emit(it, ItemState::Started, l.how, l.pid),
+            Ok(l) => {
+                self.emit(it, ItemState::Started, l.how, l.pid);
+                self.launcher.apply_limits_after(it, l.pid);
+            }
             Err(e) => return LaunchFailed(e),
         }
         Settled(self.readiness(it, timeout))
@@ -1191,6 +1378,7 @@ impl Coordinator {
                 return false;
             }
             self.emit(it, ItemState::Ready, "", None);
+            self.launcher.apply_limits_after(it, None);
         }
         true
     }
@@ -1373,5 +1561,53 @@ mod tests {
     fn a_slow_connection_still_counts() {
         let (ok, took) = time_to_ready(slow_site(|_| Duration::from_secs(5)));
         assert!(ok, "{took:?}");
+    }
+
+    #[test]
+    fn managed_item_v061_json_backward_compat_and_validate() {
+        let v061 = r#"{
+            "schema_version": 1,
+            "group_delays": {"High":0,"Medium":0,"Low":0,"Delayed":30},
+            "max_concurrency": 4,
+            "items": [{
+                "id": "48fddfbfd405",
+                "name": "OneDrive",
+                "enabled": true,
+                "group": "Delayed",
+                "order": 0,
+                "delay_seconds": 0,
+                "target": {"kind":"Exe","path":"C:\\Program Files\\Microsoft OneDrive\\OneDrive.exe","args":"","work_dir":"","ps_bypass":false,"use_pwsh":false},
+                "skip_if_running": true,
+                "running_match": "",
+                "depends_on": [],
+                "wait_for": [],
+                "ready_when": [],
+                "timeout_seconds": 120,
+                "auto_reclaim": false,
+                "origin": null,
+                "notes": ""
+            }]
+        }"#;
+        let cfg: ManagedConfig = serde_json::from_str(v061).unwrap();
+        assert_eq!(cfg.items.len(), 1);
+        assert!(cfg.items[0].limits.is_default());
+        assert!(cfg.items[0].limits.include_children);
+        assert!(cfg.validate().is_empty());
+        let reser = serde_json::to_string(&cfg).unwrap();
+        assert!(!reser.contains("\"limits\""), "default limits must be omitted in serialized JSON: {reser}");
+
+        // Invalid custom mask is caught by ManagedConfig::validate().
+        let mut bad = cfg.clone();
+        bad.items[0].limits.preset = crate::limits::LimitPreset::Custom;
+        bad.items[0].limits.affinity = crate::limits::CpuAffinity::Mask(0);
+        assert!(!bad.validate().is_empty());
+    }
+
+    #[test]
+    fn include_children_false_never_attaches_tracking_job() {
+        assert!(!should_attach_tracking_job(false, true));
+        assert!(!should_attach_tracking_job(false, false));
+        assert!(!should_attach_tracking_job(true, false));
+        assert!(should_attach_tracking_job(true, true));
     }
 }

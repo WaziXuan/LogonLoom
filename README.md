@@ -11,7 +11,8 @@ A startup manager and sign-in orchestrator for Windows. A single exe, written in
 - **Startup plan.** Click Add and choose from your installed apps, no path to type; or drop an app, a shortcut or a script on the page. When you add an app that Windows already starts, its original Windows entry is kept but disabled, so it can be restored exactly as it was. Apps start by priority (High, Medium, Low, Delayed), and each one can have:
   - a delay, counted from sign-in;
   - other apps it depends on;
-  - conditions to wait for before starting, and conditions that mean it is ready, such as `tcp 127.0.0.1:8080` or `url … proxy=… expect=204`.
+  - conditions to wait for before starting, and conditions that mean it is ready, such as `tcp 127.0.0.1:8080` or `url … proxy=… expect=204`;
+  - optional **resource limits**: one-click Background saver (Idle priority, Efficiency mode, Very low disk I/O, single efficiency core) or custom settings, covering child process trees and optional same-folder companion processes with a built-in related-process detector.
 
   Scripts start without a console window, apps that are already running are skipped, and every start is recorded on a timeline.
 - **My scripts.** Keep an eye on your own scripts in one place, whether a scheduled task runs them or something else that leaves a log. LogonLoom notifies you once when a script, its task or its log goes missing, when it stops, fails or is disabled, or when it hasn't succeeded for longer than you allow. It doesn't change or schedule the scripts.
@@ -45,15 +46,16 @@ The sign-in task `\LogonLoom` runs `logonloom.exe --autostart` with standard rig
 ```
 logonloom                    tray (opens the window if already running)
 logonloom --ui               open the window only
-logonloom --check            read-only health check
+logonloom --check [--json]   read-only health and resource-limit check
+logonloom --apply-limits [name...] [--json]
 logonloom --scan [--json] [--verify]
 logonloom --launch-managed [name...]
 logonloom --take <entry id> [--group High] [--delay N] [--direct] [--ready "<condition>"]... [--reclaim]
 logonloom --install-task | --uninstall-task
-logonloom --selftest [pure|orchestrate|system]
+logonloom --selftest [pure|orchestrate|system|table|waiting|limits]
 ```
 
-The rules that decide how a script is doing, when you are told, and how long a web check waits are proved with [Z3](https://github.com/Z3Prover/z3), and the proofs are compared with the program itself:
+The rules that decide how a script is doing, when you are told, how long a web check waits, and how process resource limits and guards behave are proved with [Z3](https://github.com/Z3Prover/z3), and the proofs are compared with the program itself:
 
 ```powershell
 pip install z3-solver
@@ -61,6 +63,8 @@ logonloom --selftest table > table.txt
 python proofs/scripts.py table.txt
 logonloom --selftest waiting > waiting.txt
 python proofs/waiting.py waiting.txt
+logonloom --selftest limits > limits.txt
+python proofs/limits.py limits.txt
 ```
 
 `--selftest system` only writes an HKCU Run test value named `LogonLoomSelfTest` and removes it at the end. Run it from a regular terminal: registry writes are virtualized when it is started by an MSIX-packaged app.

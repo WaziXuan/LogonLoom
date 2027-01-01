@@ -42,6 +42,7 @@ fn hwnd() -> HWND {
 
 /// Runs in progress: leaving the tray waits for them, so no program is left out.
 static RUNS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(vec![]);
+static LIMITS_STOP: Mutex<Option<Arc<crate::limits::SyncEvent>>> = Mutex::new(None);
 const COPY_NOTE: usize = 0x4C4C_0001;
 
 /// Title of the hidden tray window; names the build so a newer window can tell an old tray.
@@ -291,6 +292,27 @@ pub fn run(autostart: bool) -> i32 {
     if !recovered.is_empty() {
         notify(t("已完成之前中断的更改", "Finished an interrupted change"), &recovered.join("\n"));
     }
+    crate::limits::set_job_owner_active(true);
+    // Create stop + named wake/burst events synchronously BEFORE spawning `limits_daemon` or
+    // `autostart_run`, preventing any startup race where `autostart_run` fires `LimitsBurst` early.
+    let limits_handle = match (
+        crate::limits::SyncEvent::create_unnamed(true),
+        crate::limits::SyncEvent::create_named("LimitsWake", false),
+        crate::limits::SyncEvent::create_named("LimitsBurst", false),
+    ) {
+        (Ok(stop), Ok(wake), Ok(burst)) => {
+            let stop_ev = Arc::new(stop);
+            *LIMITS_STOP.lock().unwrap() = Some(Arc::clone(&stop_ev));
+            std::thread::Builder::new()
+                .name("limits-daemon".into())
+                .spawn(move || limits_daemon(stop_ev, wake, burst))
+                .ok()
+        }
+        (e1, e2, e3) => {
+            core::log(format!("limits daemon: event setup failed ({:?}, {:?}, {:?})", e1.err(), e2.err(), e3.err()));
+            None
+        }
+    };
     if autostart {
         RUNS.lock().unwrap().push(std::thread::spawn(autostart_run));
     }
@@ -336,6 +358,14 @@ pub fn run(autostart: bool) -> i32 {
         core::log("tray leaves after the run in progress");
         let _ = r.join();
     }
+    if let Some(ev) = LIMITS_STOP.lock().unwrap().take() {
+        ev.signal();
+    }
+    if let Some(h) = limits_handle {
+        let _ = h.join();
+    }
+    crate::limits::global_jobs().clear_all_limits();
+    crate::limits::set_job_owner_active(false);
     remove_icon();
     if let Some(u) = HAND_OFF.lock().unwrap().take() {
         // The new tray must find neither this window nor this lock.
@@ -477,6 +507,317 @@ pub fn check_once(asked: bool) -> bool {
         notify(t("启动应用已更改", "Startup apps changed"), &notes.join("\n"));
     }
     news
+}
+
+/// Coalesce burst rescan deadlines (`+5s`, `+15s`, `+45s`) within a 1s window so launching many
+/// limited apps during logon never drops the `+15s` or `+45s` follow-up sweeps.
+fn schedule_burst_deadlines(deadlines: &mut Vec<Instant>, now: Instant) {
+    const BURST_OFFSETS_SECS: [u64; 3] = [5, 15, 45];
+    const COALESCE_WINDOW: Duration = Duration::from_secs(1);
+    deadlines.retain(|&t| t > now);
+    for secs in BURST_OFFSETS_SECS {
+        let target = now + Duration::from_secs(secs);
+        let near = deadlines.iter().any(|&existing| {
+            existing.saturating_duration_since(target) <= COALESCE_WINDOW
+                && target.saturating_duration_since(existing) <= COALESCE_WINDOW
+        });
+        if !near {
+            deadlines.push(target);
+        }
+    }
+    deadlines.sort();
+}
+
+/// Lightweight non-elevated background daemon for process resource limits:
+/// - Zero scans / `INFINITE` kernel event wait when no enabled item has effective limits.
+/// - Burst rescans at `+5s`, `+15s`, `+45s` after launching items with limits; `30s` steady-state check.
+/// - Uses `PathCache` (`(pid, create_time)`) for zero-syscall steady-state path lookups.
+/// - Reconciles Job Object limits via `plan_job_transition` (always clearing Job flags before restore).
+/// - Silent `AccessDenied` handling (logged once per process instance; never elevates, never spams balloons).
+fn limits_daemon(
+    stop_ev: Arc<crate::limits::SyncEvent>,
+    wake_ev: crate::limits::SyncEvent,
+    burst_ev: crate::limits::SyncEvent,
+) {
+    use std::collections::{HashMap, HashSet};
+    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::{WaitForMultipleObjects, WaitForSingleObject, INFINITE};
+
+    const STEADY_MS: i64 = 30_000;
+
+    let mut cache = crate::limits::PathCache::new();
+    let mut prev_active: HashMap<String, (orchestrate::ManagedItem, crate::limits::EffectivePolicy)> =
+        HashMap::new();
+    let mut burst_deadlines: Vec<Instant> = Vec::new();
+    let mut logged_denied: HashSet<(u32, i64)> = HashSet::new();
+    let handles = [stop_ev.raw(), wake_ev.raw(), burst_ev.raw()];
+
+    loop {
+        let stopping = unsafe { WaitForSingleObject(stop_ev.raw(), 0) } == WAIT_OBJECT_0;
+        if stopping {
+            break;
+        }
+
+        let cfg = match ManagedConfig::try_load() {
+            Ok(c) => c,
+            Err(e) => {
+                core::log(format!("limits daemon: config unreadable ({e}), retrying later"));
+                let r = unsafe { WaitForMultipleObjects(&handles, false, STEADY_MS as u32) };
+                if r == WAIT_OBJECT_0 {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let topo = crate::limits::topology();
+        let jobs = crate::limits::global_jobs();
+        let mut cur_active: HashMap<String, (&orchestrate::ManagedItem, crate::limits::EffectivePolicy)> =
+            HashMap::new();
+        for it in &cfg.items {
+            if it.enabled && !it.pending {
+                if let Some(ep) = it.limits.resolve(topo) {
+                    cur_active.insert(it.id.clone(), (it, ep));
+                }
+            }
+        }
+
+        // Reconcile Job Object transitions BEFORE scanning/restoring/applying processes.
+        let mut all_ids: HashSet<String> = prev_active.keys().cloned().collect();
+        all_ids.extend(cur_active.keys().cloned());
+        all_ids.extend(jobs.item_ids());
+
+        let mut pending_restores: Vec<(orchestrate::ManagedItem, Vec<u32>)> = Vec::new();
+        let mut pending_active_transitions: Vec<(
+            Option<orchestrate::ManagedItem>,
+            Option<crate::limits::EffectivePolicy>,
+            Vec<u32>,
+            orchestrate::ManagedItem,
+            crate::limits::EffectivePolicy,
+        )> = Vec::new();
+
+        for id in &all_ids {
+            let mut has_job = jobs.has_job(id);
+            let prev_eff = prev_active.contains_key(id);
+            let new_act = cur_active.contains_key(id);
+            // If an active item toggled `include_children` to false, clear & remove its Job immediately
+            // AND preserve the cleared child PIDs so they can be restored unless owned by another item.
+            let mut dropped_job_pids = vec![];
+            if has_job && new_act && cur_active.get(id).is_some_and(|(it, _)| !it.limits.include_children) {
+                dropped_job_pids = jobs.clear_and_remove(id);
+                has_job = false;
+            }
+            let pol_changed = match (prev_active.get(id), cur_active.get(id)) {
+                (Some((_, p1)), Some((_, p2))) => p1 != p2,
+                // First sight of an item that already had a Job registered (e.g. by autostart_run):
+                // reconcile its Job limits unconditionally (idempotent if already matching).
+                (None, Some(_)) => has_job,
+                _ => false,
+            };
+            let plan = crate::limits::plan_job_transition(has_job, prev_eff, new_act, pol_changed);
+            let cleared_pids = if plan.clear_job {
+                jobs.clear_and_remove(id)
+            } else {
+                vec![]
+            };
+            if plan.update_job {
+                jobs.update_limits(id, cur_active.get(id).map(|(_, ep)| ep));
+            }
+            if plan.restore_pids {
+                if let Some((prev_item, _)) = prev_active.get(id) {
+                    pending_restores.push((prev_item.clone(), cleared_pids));
+                }
+            }
+            if new_act {
+                if let Some(&(cur_item, cur_pol)) = cur_active.get(id) {
+                    let prev_entry = prev_active.get(id);
+                    let changed_scope_or_policy = prev_entry.is_some_and(|(pi, pp)| {
+                        *pp != cur_pol
+                            || pi.limits != cur_item.limits
+                            || pi.running_match != cur_item.running_match
+                            || pi.target != cur_item.target
+                    });
+                    if changed_scope_or_policy || !dropped_job_pids.is_empty() {
+                        pending_active_transitions.push((
+                            prev_entry.map(|(pi, _)| pi.clone()),
+                            prev_entry.map(|(_, pp)| *pp),
+                            dropped_job_pids,
+                            cur_item.clone(),
+                            cur_pol,
+                        ));
+                    }
+                }
+            }
+        }
+
+        let now = Instant::now();
+        burst_deadlines.retain(|&t| t > now);
+        let burst_ms = burst_deadlines
+            .iter()
+            .min()
+            .map(|&t| (t - now).as_millis().max(1) as i64)
+            .unwrap_or(-1);
+
+        let any_effective = !cur_active.is_empty();
+        let step = crate::limits::daemon_next_step(
+            false,
+            any_effective,
+            !pending_restores.is_empty(),
+            burst_ms,
+            STEADY_MS,
+        );
+        if step.should_exit {
+            break;
+        }
+
+        if step.should_scan {
+            match core::procs::in_session_checked() {
+                Ok(procs_list) => {
+                    cache.prune(&procs_list);
+                    let live_keys: HashSet<(u32, i64)> =
+                        procs_list.iter().map(|p| (p.pid, p.create_time)).collect();
+                    logged_denied.retain(|k| live_keys.contains(k));
+                    let ct_by_pid: HashMap<u32, i64> =
+                        procs_list.iter().map(|p| (p.pid, p.create_time)).collect();
+
+                    let active_owners =
+                        crate::limits::compute_active_owners(&cfg, Some(jobs), &procs_list, &mut cache);
+                    let active_owned_pids: HashSet<u32> = active_owners.keys().copied().collect();
+
+                    // Execute queued restores AFTER Job limits were cleared above, skipping any PID
+                    // currently owned by another active limited item.
+                    for (prev_item, extra_pids) in &pending_restores {
+                        let reports = crate::limits::restore_item_processes(
+                            prev_item,
+                            extra_pids,
+                            &active_owned_pids,
+                            &procs_list,
+                            &mut cache,
+                        );
+                        for r in reports {
+                            if matches!(r.outcome, crate::limits::ApplyOutcome::AccessDenied) {
+                                let key = (r.pid, ct_by_pid.get(&r.pid).copied().unwrap_or(0));
+                                if logged_denied.insert(key) {
+                                    core::log(format!(
+                                        "limits daemon: access denied restoring {} (pid {}, {})",
+                                        prev_item.name, r.pid, r.name
+                                    ));
+                                }
+                            }
+                        }
+                    }
+
+                    // Execute active-to-active scope narrowing & layer relaxation deltas
+                    // right after Job limits were updated/cleared above.
+                    for (prev_item, prev_pol, dropped_job_pids, cur_item, cur_pol) in
+                        &pending_active_transitions
+                    {
+                        let (relaxed, dropped) = crate::limits::apply_item_transition_delta(
+                            prev_item.as_ref(),
+                            prev_pol.as_ref(),
+                            dropped_job_pids,
+                            cur_item,
+                            cur_pol,
+                            &active_owners,
+                            &procs_list,
+                            &mut cache,
+                        );
+                        for r in relaxed.into_iter().chain(dropped) {
+                            if matches!(r.outcome, crate::limits::ApplyOutcome::AccessDenied) {
+                                let key = (r.pid, ct_by_pid.get(&r.pid).copied().unwrap_or(0));
+                                if logged_denied.insert(key) {
+                                    core::log(format!(
+                                        "limits daemon: access denied updating {} (pid {}, {})",
+                                        cur_item.name, r.pid, r.name
+                                    ));
+                                }
+                            }
+                        }
+                    }
+
+                    // Apply limits for all currently active limited items.
+                    if any_effective {
+                        let reports = crate::limits::apply_config_limits_with_procs(
+                            &cfg,
+                            None,
+                            Some(jobs),
+                            &procs_list,
+                            &mut cache,
+                        );
+                        for rep in reports {
+                            for p in rep.processes {
+                                if matches!(p.outcome, crate::limits::ApplyOutcome::AccessDenied) {
+                                    let key = (p.pid, ct_by_pid.get(&p.pid).copied().unwrap_or(0));
+                                    if logged_denied.insert(key) {
+                                        core::log(format!(
+                                            "limits daemon: access denied on {} (pid {}, {})",
+                                            rep.name, p.pid, p.name
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    jobs.prune_empty();
+                }
+                Err(e) => core::log(format!("limits daemon: snapshot failed: {e}")),
+            }
+        } else {
+            // Completely idle: release cached paths and prune empty jobs.
+            cache.prune(&[]);
+            logged_denied.clear();
+            jobs.prune_empty();
+        }
+
+        prev_active = cur_active
+            .into_iter()
+            .map(|(id, (it, ep))| (id, (it.clone(), ep)))
+            .collect();
+
+        let timeout = if step.wait_infinite {
+            INFINITE
+        } else {
+            step.wait_ms.clamp(1, u32::MAX as i64) as u32
+        };
+
+        let w = unsafe { WaitForMultipleObjects(&handles, false, timeout) };
+        if w == WAIT_OBJECT_0 {
+            break;
+        } else if w.0 == WAIT_OBJECT_0.0 + 2 {
+            // Launch burst signaled: schedule coalesced +5s, +15s, +45s follow-up sweeps.
+            schedule_burst_deadlines(&mut burst_deadlines, Instant::now());
+        } else if w.0 != WAIT_OBJECT_0.0 + 1 && w != WAIT_TIMEOUT {
+            // Unexpected WaitForMultipleObjects failure; back off briefly before re-checking stop_ev.
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    crate::limits::global_jobs().clear_all_limits();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn burst_deadlines_coalesce_without_dropping_15s_or_45s() {
+        let t0 = Instant::now();
+        let mut d = Vec::new();
+        // Simulate 8 items launching 100ms apart during logon.
+        for i in 0..8 {
+            schedule_burst_deadlines(&mut d, t0 + Duration::from_millis(i * 100));
+        }
+        assert_eq!(d.len(), 3, "nearby launches must coalesce to 3 deadlines (+5s, +15s, +45s)");
+        assert_eq!(d[0].duration_since(t0), Duration::from_secs(5));
+        assert_eq!(d[1].duration_since(t0), Duration::from_secs(15));
+        assert_eq!(d[2].duration_since(t0), Duration::from_secs(45));
+
+        // Another launch 3s later adds its own +5s/+15s/+45s without evicting the earlier +45s!
+        schedule_burst_deadlines(&mut d, t0 + Duration::from_secs(3));
+        assert_eq!(d.len(), 6);
+        assert!(d.contains(&(t0 + Duration::from_secs(45))));
+        assert!(d.contains(&(t0 + Duration::from_secs(48))));
+    }
 }
 
 // ---------------------------------------------------------------- Win32

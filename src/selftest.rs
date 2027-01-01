@@ -46,6 +46,10 @@ pub fn run(which: Option<&str>) -> i32 {
         crate::orchestrate::print_waiting();
         return 0;
     }
+    if which == Some("limits") {
+        crate::limits::print_selftest_table();
+        return 0;
+    }
     let tmp = std::env::temp_dir().join(format!("LogonLoom-selftest-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp);
     paths::set_root(tmp.clone());
@@ -339,6 +343,9 @@ fn system(t: &mut T, tmp: &Path) {
     let n = core::procs::in_session().iter().filter(|p| p.name.eq_ignore_ascii_case("ll-selftest-sleeper.exe")).count();
     t.check("two simultaneous runs start a program once", n == 1 && states == ["AlreadyRunning", "Started"], (n, &states));
 
+    // 1b. Live 4-layer resource limits + CREATE_SUSPENDED non-killing Job Object + child inheritance + restore.
+    system_limits(t, tmp);
+
     // 2. TCP condition against a local listener.
     let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = lst.local_addr().unwrap().port();
@@ -455,4 +462,260 @@ fn system(t: &mut T, tmp: &Path) {
     let _ = run.delete_value(name);
     let _ = approved::write(&aref, None);
     t.check("cleanup", run.get_value::<String, _>(name).is_err() && approved::read(&aref).is_none(), "");
+}
+
+/// Live Windows resource-limit system test:
+/// (a) CREATE_SUSPENDED + non-killing Job Object propagates priority/affinity to a spawned child process,
+/// (b) all 4 layers (Idle, EcoQoS, VeryLow IO, SingleCore) verified via Win32 readback,
+/// (c) clearing/dropping the Job Object does NOT kill parent or child,
+/// (d) clearing Job limits + restore_pid restores all 4 layers back to default,
+/// (e) clean termination with 0 lingering processes.
+fn system_limits(t: &mut T, tmp: &Path) {
+    use crate::limits::{self, ApplyOutcome, CpuPriority, LimitPreset, ResourceLimits};
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
+
+    struct JobOwnerGuard(bool);
+    impl Drop for JobOwnerGuard {
+        fn drop(&mut self) {
+            limits::global_jobs().clear_all_limits();
+            limits::set_job_owner_active(self.0);
+        }
+    }
+
+    struct ProcCleanupGuard {
+        pids: Vec<u32>,
+    }
+    impl Drop for ProcCleanupGuard {
+        fn drop(&mut self) {
+            for &pid in &self.pids {
+                terminate_pid_wait(pid);
+            }
+        }
+    }
+
+    fn terminate_pid_wait(pid: u32) {
+        if pid <= 4 {
+            return;
+        }
+        unsafe {
+            if let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) {
+                let _ = TerminateProcess(h, 0);
+                let _ = WaitForSingleObject(h, 5_000);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+
+    let prev_owner = limits::is_job_owner_active();
+    limits::set_job_owner_active(true);
+    let _owner_guard = JobOwnerGuard(prev_owner);
+    let mut cleanup = ProcCleanupGuard { pids: vec![] };
+
+    let dummy = tmp.join("ll-selftest-limits.exe");
+    if let Err(e) = std::fs::copy(std::env::current_exe().unwrap(), &dummy) {
+        t.check("limits system: copy sleeper exe", false, e);
+        return;
+    }
+
+    let mut it = ManagedItem::new(
+        "limits-sleeper",
+        Target {
+            kind: TargetKind::Exe,
+            path: dummy.to_string_lossy().into(),
+            args: "--sleep 25 --spawn-child".into(),
+            work_dir: String::new(),
+            ps_bypass: false,
+            use_pwsh: false,
+        },
+    );
+    it.limits = ResourceLimits {
+        preset: LimitPreset::BackgroundSaver,
+        ..Default::default()
+    };
+    let policy = it.limits.resolve(limits::topology()).unwrap();
+
+    // (a) Launch suspended + attach non-killing Job Object + pre-resume apply + resume.
+    let launched = SilentLauncher.launch(&it);
+    let parent_pid = match &launched {
+        Ok(l) => l.pid.unwrap_or(0),
+        Err(_) => 0,
+    };
+    if parent_pid > 4 {
+        cleanup.pids.push(parent_pid);
+    }
+    t.check("limits system: launch with CREATE_SUSPENDED + Job", parent_pid > 4, &launched);
+    if parent_pid <= 4 {
+        return;
+    }
+
+    // Wait up to 5s for the child process spawned by `--spawn-child` to appear in Job + PPID tree.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut child_pid = 0u32;
+    while Instant::now() < deadline {
+        let job_pids = limits::global_jobs().pids_for(&it.id);
+        let procs = core::procs::in_session_checked().unwrap_or_default();
+        let desc = limits::expand_descendants(&[parent_pid], &procs);
+        if let Some(&cp) = job_pids.iter().find(|&&p| p != parent_pid && desc.contains(&p)) {
+            child_pid = cp;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if child_pid > 4 {
+        cleanup.pids.push(child_pid);
+    }
+    t.check(
+        "limits system: child process tracked in Job Object and PPID/CreateTime tree",
+        child_pid > 4,
+        (parent_pid, child_pid, limits::global_jobs().pids_for(&it.id)),
+    );
+    if child_pid <= 4 {
+        return;
+    }
+
+    // Verify Job Object automatically propagated priority + affinity to child BEFORE any apply_to_pid(child)!
+    let child_inherited = limits::read_process_state(child_pid);
+    let child_job_ok = child_inherited.as_ref().is_ok_and(|st| {
+        st.priority == Some(CpuPriority::Idle) && st.affinity_mask == policy.affinity_mask
+    });
+    t.check(
+        "limits system: Job Object propagated Idle priority & SingleCore affinity to child automatically",
+        child_job_ok,
+        &child_inherited,
+    );
+
+    // (b) Apply remaining layers (EcoQoS + VeryLow IO) to child and verify all 4 layers on both parent & child.
+    let child_apply = limits::apply_to_pid(child_pid, "ll-selftest-limits.exe", &policy);
+    let parent_st = limits::read_process_state(parent_pid);
+    let child_st = limits::read_process_state(child_pid);
+    let four_layer_ok = |st: &Result<limits::ProcessLimitState, ApplyOutcome>| {
+        st.as_ref().is_ok_and(|s| {
+            s.priority == Some(CpuPriority::Idle)
+                && s.eco_qos == Some(true)
+                && s.io_priority == Some(0)
+                && s.affinity_mask == policy.affinity_mask
+                && limits::is_compliant(s, &policy)
+        })
+    };
+    t.check(
+        "limits system: parent has all 4 layers verified via Win32 readback",
+        four_layer_ok(&parent_st),
+        &parent_st,
+    );
+    t.check(
+        "limits system: child has all 4 layers verified via Win32 readback",
+        matches!(child_apply, ApplyOutcome::Applied | ApplyOutcome::AlreadyCompliant)
+            && four_layer_ok(&child_st),
+        (&child_apply, &child_st),
+    );
+
+    // (b2) Live layer relaxation check: relax Priority, I/O, and Affinity to Default/All while keeping EcoQoS active.
+    let eco_only_policy = limits::resolve_policy(
+        &ResourceLimits {
+            preset: LimitPreset::Custom,
+            efficiency_mode: true,
+            ..Default::default()
+        },
+        limits::topology(),
+    )
+    .unwrap();
+    let relax = limits::plan_layer_relaxations(Some(&policy), &eco_only_policy);
+    limits::global_jobs().update_limits(&it.id, Some(&eco_only_policy));
+    let rlp = limits::apply_layer_relaxations_to_pid(parent_pid, "ll-selftest-limits.exe", None, relax);
+    let rlc = limits::apply_layer_relaxations_to_pid(child_pid, "ll-selftest-limits.exe", None, relax);
+    let parent_relaxed = limits::read_process_state(parent_pid);
+    let child_relaxed = limits::read_process_state(child_pid);
+    let relaxed_ok = |st: &Result<limits::ProcessLimitState, ApplyOutcome>| {
+        st.as_ref().is_ok_and(|s| {
+            s.priority == Some(CpuPriority::Normal)
+                && s.eco_qos == Some(true)
+                && s.io_priority == Some(2)
+                && s.affinity_mask == Some(s.system_affinity_mask)
+        })
+    };
+    t.check(
+        "limits system: layer relaxation unpins CPU/priority/IO while keeping EcoQoS on parent & child",
+        rlp == ApplyOutcome::Restored
+            && rlc == ApplyOutcome::Restored
+            && relaxed_ok(&parent_relaxed)
+            && relaxed_ok(&child_relaxed),
+        (&rlp, &rlc, &parent_relaxed, &child_relaxed),
+    );
+
+    // (c) Clear & drop non-killing Job Object: neither parent nor child may terminate!
+    let cleared = limits::global_jobs().clear_and_remove(&it.id);
+    std::thread::sleep(Duration::from_millis(150));
+    let still_alive = limits::read_process_state(parent_pid).is_ok()
+        && limits::read_process_state(child_pid).is_ok();
+    t.check(
+        "limits system: closing/clearing non-killing Job leaves parent & child alive",
+        cleared.contains(&parent_pid) && cleared.contains(&child_pid) && still_alive,
+        (&cleared, still_alive),
+    );
+
+    // (d) Restore both parent and child back to Windows defaults and verify via Win32 readback.
+    let rp = limits::restore_pid(parent_pid, "ll-selftest-limits.exe");
+    let rc = limits::restore_pid(child_pid, "ll-selftest-limits.exe");
+    let parent_restored = limits::read_process_state(parent_pid);
+    let child_restored = limits::read_process_state(child_pid);
+    let default_ok = |st: &Result<limits::ProcessLimitState, ApplyOutcome>| {
+        st.as_ref().is_ok_and(|s| {
+            s.priority == Some(CpuPriority::Normal)
+                && s.eco_qos == Some(false)
+                && s.io_priority == Some(2)
+                && s.affinity_mask == Some(s.system_affinity_mask)
+        })
+    };
+    t.check(
+        "limits system: restore_pid restored all 4 layers to default on parent & child",
+        rp == ApplyOutcome::Restored
+            && rc == ApplyOutcome::Restored
+            && default_ok(&parent_restored)
+            && default_ok(&child_restored),
+        (&rp, &rc, &parent_restored, &child_restored),
+    );
+
+    // (e) Verify `include_children = false` applies all 4 layers to main process WITHOUT attaching a Job Object.
+    let mut no_child_it = ManagedItem::new(
+        "limits-no-child-job",
+        Target {
+            kind: TargetKind::Exe,
+            path: dummy.to_string_lossy().into(),
+            args: "--sleep 15".into(),
+            work_dir: String::new(),
+            ps_bypass: false,
+            use_pwsh: false,
+        },
+    );
+    no_child_it.limits = ResourceLimits {
+        preset: LimitPreset::BackgroundSaver,
+        include_children: false,
+        ..Default::default()
+    };
+    let nc_launched = SilentLauncher.launch(&no_child_it);
+    let nc_pid = nc_launched.as_ref().ok().and_then(|l| l.pid).unwrap_or(0);
+    if nc_pid > 4 {
+        cleanup.pids.push(nc_pid);
+    }
+    let nc_has_job = limits::global_jobs().has_job(&no_child_it.id);
+    let nc_st = if nc_pid > 4 { limits::read_process_state(nc_pid) } else { Err(ApplyOutcome::Exited) };
+    t.check(
+        "limits system: include_children=false limits main process without attaching Job Object",
+        nc_pid > 4 && !nc_has_job && four_layer_ok(&nc_st),
+        (nc_pid, nc_has_job, &nc_st),
+    );
+
+    // (f) Clean termination and verify 0 lingering ll-selftest-limits.exe processes.
+    for pid in std::mem::take(&mut cleanup.pids) {
+        terminate_pid_wait(pid);
+    }
+    let lingering = core::procs::in_session_checked()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.name.eq_ignore_ascii_case("ll-selftest-limits.exe"))
+        .count();
+    t.check("limits system: 0 lingering test processes after cleanup", lingering == 0, lingering);
 }

@@ -11,7 +11,8 @@ Windows 自启管理 + 登录启动编排，单个 exe，Rust 编写。
 - **启动计划**：点“添加”，从已安装的应用里选一个就行，不用填路径；也可以把应用、快捷方式或脚本拖进来。把 Windows 已在启动的应用添加到启动计划后，原来的 Windows 启动项会保留，只是被禁用，以后能原样还原。应用按“高 / 中 / 低 / 延迟”优先级启动，可以设置：
   - 延迟，从登录时刻起算；
   - 依赖；
-  - 启动前的等待条件和启动后的就绪条件，比如 `tcp 127.0.0.1:2048`、`url … proxy=… expect=204`。
+  - 启动前的等待条件和启动后的就绪条件，比如 `tcp 127.0.0.1:2048`、`url … proxy=… expect=204`；
+  - 可选的**资源限制**：一键“后台节能”（空闲优先级、效率模式、极低磁盘 I/O、单能效核）或自定义四项设置，自动覆盖子进程树，可选包含同安装目录伴生进程并内置“探测关联进程…”。
   
   脚本启动时不弹窗口，已在运行的程序会被跳过，每次启动都记录在时间线里。
 - **我的脚本**：在一处查看自己的脚本，不管它由计划任务运行，还是由其他会留下日志的方式运行。脚本、任务或日志丢失，脚本停止、失败、被禁用，或超过设定时间没有成功运行时，LogonLoom 会通知一次。它不修改脚本，也不代为安排运行时间。
@@ -40,15 +41,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\update.ps1
 ```
 logonloom                    托盘（已在运行则打开窗口）
 logonloom --ui               只开管理窗口
-logonloom --check            只读检查
+logonloom --check [--json]   只读健康与资源限制检查
+logonloom --apply-limits [名字...] [--json]
 logonloom --scan [--json] [--verify]
 logonloom --launch-managed [名字...]
 logonloom --take <entry id> [--group High] [--delay N] [--direct] [--ready "<条件>"]... [--reclaim]
 logonloom --install-task | --uninstall-task
-logonloom --selftest [pure|orchestrate|system]
+logonloom --selftest [pure|orchestrate|system|table|waiting|limits]
 ```
 
-脚本状态的判断规则、通知时机和网页检查的等待时间用 [Z3](https://github.com/Z3Prover/z3) 做了证明，并与程序本身逐项核对：
+脚本状态的判断规则、通知时机、网页检查的等待时间以及进程资源限制与安全守卫规则用 [Z3](https://github.com/Z3Prover/z3) 做了证明，并与程序本身逐项核对：
 
 ```powershell
 pip install z3-solver
@@ -56,6 +58,8 @@ logonloom --selftest table > table.txt
 python proofs/scripts.py table.txt
 logonloom --selftest waiting > waiting.txt
 python proofs/waiting.py waiting.txt
+logonloom --selftest limits > limits.txt
+python proofs/limits.py limits.txt
 ```
 
 `--selftest system` 只会写名为 `LogonLoomSelfTest` 的 HKCU Run 测试值，结束后会清理掉。请在普通终端里运行；由 MSIX 打包的应用启动时，注册表写入会被虚拟化。
